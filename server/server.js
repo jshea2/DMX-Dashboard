@@ -14,7 +14,7 @@ const { runMigrations } = require('./migration');
 const { publicClientId, shortIdFromSecret, isLoopbackAddress } = require('./clientIds');
 
 const IS_PRODUCTION = process.env.NODE_ENV === 'production';
-const DEFAULT_PORT = 3000;
+const DEFAULT_PORT = 5120;
 const VALID_ROLES = ['viewer', 'controller', 'moderator', 'editor'];
 const ROLE_RANK = { viewer: 0, controller: 1, moderator: 2, editor: 3 };
 // Keys of the config that make up the show itself. Operators who are not
@@ -82,6 +82,9 @@ app.use('/api', (req, res, next) => {
   const isLocal = isLoopbackAddress(req.socket.remoteAddress);
   const client = clientId ? (config.get().clients || []).find(c => c.id === clientId) : null;
   req.caller = { clientId, isLocal, known: Boolean(client) };
+  // Lets the desktop app confirm that whatever answers on this port is really
+  // DMX Dashboard and not another program that got the port first.
+  res.set('X-DMX-Dashboard', '1');
   next();
 });
 
@@ -619,6 +622,10 @@ const broadcast = (message) => {
   wss.clients.forEach((client) => sendJson(client, payload));
 };
 
+// ws repeats the HTTP server's errors on itself; without a listener a busy port
+// would crash with a stack trace before the readable message below is printed.
+wss.on('error', () => {});
+
 wss.on('connection', (ws, req) => {
   let clientId = null; // public id, set once the device has identified itself
   ws.isAlive = true;
@@ -814,7 +821,7 @@ const serverBindAddress = serverCfg.server?.bindAddress || '0.0.0.0';
 
 server.on('error', (error) => {
   if (error.code === 'EADDRINUSE') {
-    console.error(`Port ${serverPort} is already in use. Is DMX Dashboard already running?`);
+    console.error(`Port ${serverPort} is already in use by another program (or another copy of DMX Dashboard).`);
   } else if (error.code === 'EADDRNOTAVAIL') {
     console.error(`Cannot listen on ${serverBindAddress}: that address is not on this computer.`);
   } else {

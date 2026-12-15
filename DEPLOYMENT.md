@@ -33,7 +33,7 @@
 
 ## Testing
 
-1. [ ] Test from PC browser (http://localhost:3000)
+1. [ ] Test from PC browser (http://localhost:5120)
 2. [ ] Test from phone/tablet on same network
 3. [ ] Verify WebSocket connection (check for "Disconnected" warning)
 4. [ ] Test each look individually
@@ -48,7 +48,7 @@
 
 - [ ] PC and mobile devices on same WiFi/network
 - [ ] Static IP recommended for PC (or DHCP reservation)
-- [ ] Firewall allows inbound connections on port 3000
+- [ ] Firewall allows inbound connections on port 5120
 - [ ] DMX gateway/console receiving data (check indicators)
 
 ## Optional: Auto-Start
@@ -62,7 +62,7 @@
 
 You can create a QR code pointing to the Network URL for easy phone access:
 
-1. Get the Network URL (e.g., http://192.168.1.100:3000)
+1. Get the Network URL (e.g., http://192.168.1.100:5120)
 2. Use a QR code generator website
 3. Print and post near the control area
 
@@ -77,7 +77,7 @@ You can create a QR code pointing to the Network URL for easy phone access:
 **Connection Issues:**
 - Verify same network
 - Check firewall settings
-- Verify port 3000 is not blocked
+- Verify port 5120 is not blocked
 - Try using IP address instead of hostname
 
 **DMX Output Issues:**

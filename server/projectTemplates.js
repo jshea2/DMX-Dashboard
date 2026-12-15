@@ -212,7 +212,7 @@ const createBaseConfig = () => ({
     outputFps: 30
   },
   server: {
-    port: 3000,
+    port: 5120,
     bindAddress: '0.0.0.0'
   },
   webServer: {

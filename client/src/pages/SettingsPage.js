@@ -2148,10 +2148,10 @@ const SettingsPage = () => {
   };
 
   // Single source of truth for the server port: configured port, else the port this
-  // page was loaded from, else 3000.
+  // page was loaded from, else the default.
   const getServerPort = () => {
-    const port = Number(config?.server?.port || window.location.port || 3000);
-    return Number.isFinite(port) && port > 0 ? port : 3000;
+    const port = Number(config?.server?.port || window.location.port || 5120);
+    return Number.isFinite(port) && port > 0 ? port : 5120;
   };
 
   const handleCopyDashboardUrl = async (layoutId, url) => {

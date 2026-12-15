@@ -264,7 +264,7 @@ npm run dev
 
 This starts:
 - React dev server on port 3001 (with hot reload)
-- Express API server on port 2996 (dev) or the configured port, default 3000
+- Express API server on port 2996 (dev) or the configured port, default 5120
 - WebSocket server on the same port as the API
 
 ### Building for Production

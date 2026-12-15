@@ -3,6 +3,7 @@ const { autoUpdater } = require('electron-updater');
 const path = require('path');
 const fs = require('fs');
 const http = require('http');
+const net = require('net');
 const dns = require('dns').promises;
 const { fork } = require('child_process');
 const { createBlankConfig, createDemoConfig } = require('../server/projectTemplates');
@@ -13,7 +14,7 @@ const {
   serializeProjectFile
 } = require('../server/projectFile');
 
-const DEFAULT_PORT = 3000;
+const DEFAULT_PORT = 5120;
 const MAX_SERVER_LOG_BYTES = 5 * 1024 * 1024;
 const isDev = !app.isPackaged;
 const RELEASES_URL = 'https://github.com/jshea2/DMX-Dashboard/releases';
@@ -199,7 +200,10 @@ const waitForServer = (port, retries = 60, delayMs = 250) => {
       attempts += 1;
       const req = http.get(`http://127.0.0.1:${port}/api/state`, (res) => {
         res.resume();
-        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 500) {
+        // Only our own server sends this header. Another program answering on
+        // the same port must never be mistaken for it and shown in the window.
+        const isOurs = res.headers['x-dmx-dashboard'] === '1';
+        if (isOurs && res.statusCode && res.statusCode >= 200 && res.statusCode < 500) {
           resolve();
           return;
         }
@@ -440,6 +444,82 @@ const buildApplicationMenu = () => {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 };
 
+const readBindAddress = () => {
+  try {
+    const cfg = JSON.parse(fs.readFileSync(getConfigPath(), 'utf8'));
+    return cfg?.server?.bindAddress || '0.0.0.0';
+  } catch (err) {
+    return '0.0.0.0';
+  }
+};
+
+const isPortFree = (port, host) => new Promise((resolve) => {
+  const tester = net.createServer();
+  tester.once('error', (err) => resolve(err.code !== 'EADDRINUSE'));
+  tester.once('listening', () => tester.close(() => resolve(true)));
+  tester.listen(port, host);
+});
+
+const findFreePort = async (busyPort, host) => {
+  const candidates = [DEFAULT_PORT];
+  for (let offset = 1; offset <= 20; offset += 1) {
+    candidates.push(DEFAULT_PORT + offset);
+  }
+  for (const candidate of candidates) {
+    if (candidate !== busyPort && await isPortFree(candidate, host)) {
+      return candidate;
+    }
+  }
+  return null;
+};
+
+// Remember the new port in the config so phones, QR codes and the next launch
+// all agree. Before the first config exists, it only applies to this run.
+const useServerPort = (port) => {
+  const configPath = getConfigPath();
+  try {
+    const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
+    cfg.server = { ...(cfg.server || {}), port };
+    const tempPath = `${configPath}.port-tmp`;
+    fs.writeFileSync(tempPath, JSON.stringify(cfg, null, 2));
+    fs.renameSync(tempPath, configPath);
+  } catch (err) {
+    process.env.DMX_SERVER_PORT = String(port);
+  }
+};
+
+// If another program already has our port, say so and offer a free one,
+// instead of starting a server that cannot listen.
+const resolvePortConflict = async () => {
+  if (isDev && process.env.ELECTRON_START_URL) return true;
+  if (process.env.DMX_SERVER_PORT || process.env.PORT) return true;
+
+  for (;;) {
+    const port = readServerPort();
+    const host = readBindAddress();
+    if (await isPortFree(port, host)) return true;
+
+    const freePort = await findFreePort(port, host);
+    const buttons = freePort ? [`Use Port ${freePort}`, 'Try Again', 'Quit'] : ['Try Again', 'Quit'];
+    const { response } = await dialog.showMessageBox({
+      type: 'warning',
+      title: 'Port in use',
+      message: `Port ${port} is being used by another program`,
+      detail: freePort
+        ? `DMX Dashboard cannot start on port ${port}.\n\nSwitch to port ${freePort}, or close the other program and try again. If you switch, phones and tablets will need the new address (the QR code in Settings updates automatically).`
+        : `DMX Dashboard cannot start on port ${port}. Close the other program and try again.`,
+      buttons,
+      defaultId: 0,
+      cancelId: buttons.length - 1
+    });
+    const choice = buttons[response];
+    if (choice === 'Quit') return false;
+    if (choice !== 'Try Again' && freePort) {
+      useServerPort(freePort);
+    }
+  }
+};
+
 const startServer = () => {
   const configPath = getConfigPath();
   const serverEntry = path.join(app.getAppPath(), 'server', 'server.js');
@@ -574,6 +654,11 @@ const isAppUrl = (url, startUrl) => {
 };
 
 const createWindow = async () => {
+  if (!(await resolvePortConflict())) {
+    isQuitting = true;
+    app.quit();
+    return;
+  }
   const port = startServer();
   serverPort = port;
   const startUrl = process.env.ELECTRON_START_URL || `http://127.0.0.1:${port}`;
