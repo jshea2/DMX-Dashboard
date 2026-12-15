@@ -29,6 +29,10 @@ let currentProjectPath = null;
 let isQuitting = false;
 let serverRestartTimes = [];
 
+// Must run before anything asks Electron for a path (the single-instance lock
+// below does): the name decides the data folder, and it is fixed on first use.
+app.setName('DMX Dashboard');
+
 // Only one copy of the app may run: a second copy would fail to start its own
 // server and quietly attach to the first one's.
 const hasSingleInstanceLock = app.requestSingleInstanceLock();
@@ -144,8 +148,6 @@ const saveProjectToPath = async (targetPath) => {
   setCurrentProjectPath(targetPath);
 };
 
-app.setName('DMX Dashboard');
-
 const getConfigPath = () => {
   if (process.env.DMX_CONFIG_PATH) {
     return process.env.DMX_CONFIG_PATH;
@@ -154,6 +156,39 @@ const getConfigPath = () => {
     return path.join(app.getAppPath(), 'server', 'config.json');
   }
   return path.join(app.getPath('userData'), 'config.json');
+};
+
+// Versions 1.1.2 and 1.1.3 kept their data in "dmx-dashboard" instead of
+// "DMX Dashboard". If a show was set up there, bring it over once, keeping a
+// copy of the config it replaces.
+const adoptStrayConfig = () => {
+  if (!app.isPackaged || process.env.DMX_CONFIG_PATH) return;
+  try {
+    const strayDir = path.join(app.getPath('appData'), 'dmx-dashboard');
+    const strayPath = path.join(strayDir, 'config.json');
+    const configPath = getConfigPath();
+    if (path.dirname(configPath) === strayDir || !fs.existsSync(strayPath)) return;
+
+    const raw = fs.readFileSync(strayPath, 'utf8');
+    const stray = JSON.parse(raw);
+    const hasShow = (Array.isArray(stray.fixtures) && stray.fixtures.length > 0)
+      || (Array.isArray(stray.looks) && stray.looks.length > 0);
+
+    if (hasShow) {
+      fs.mkdirSync(path.dirname(configPath), { recursive: true });
+      if (fs.existsSync(configPath)) {
+        fs.copyFileSync(configPath, `${configPath}.before-1.1.4`);
+      }
+      const tempPath = `${configPath}.tmp`;
+      fs.writeFileSync(tempPath, raw);
+      fs.renameSync(tempPath, configPath);
+      logUpdater('Adopted config saved by 1.1.2/1.1.3 from the "dmx-dashboard" folder.');
+    }
+    // Either way, never look at it again.
+    fs.renameSync(strayPath, `${strayPath}.migrated`);
+  } catch (err) {
+    console.warn('[Electron] Could not carry over the 1.1.3 config:', err.message);
+  }
 };
 
 const readServerPort = () => {
@@ -805,6 +840,7 @@ app.on('second-instance', () => {
 
 app.whenReady().then(async () => {
   if (!hasSingleInstanceLock) return;
+  adoptStrayConfig();
   loadProjectMeta();
   buildApplicationMenu();
   await createWindow();
