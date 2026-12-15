@@ -1,30 +1,26 @@
 // Client authentication and authorization manager
 const config = require('./config');
+const { isLoopbackAddress } = require('./clientIds');
 
+const VALID_ROLES = ['viewer', 'controller', 'moderator', 'editor'];
+const MAX_NICKNAME_LENGTH = 40;
+
+// Client ids used throughout this file are the PUBLIC ids (see clientIds.js),
+// never the secret a device authenticates with.
 class ClientManager {
   constructor() {
-    this.activeConnections = new Map(); // clientId -> { ws, lastSeen, ip, userAgent }
+    // clientId -> { sockets: Set<ws>, lastSeen, ip, userAgent }
+    // One device can have several tabs open, so each client has a set of sockets.
+    this.activeConnections = new Map();
   }
 
-  // Check if connection is from localhost
+  // Check if connection is from this computer
   isLocalhost(req) {
-    const ip = req.socket.remoteAddress || req.connection.remoteAddress;
-    const hostname = req.hostname;
-
-    // Check for IPv4 and IPv6 localhost
-    const isLoopback = ip === '127.0.0.1' ||
-                       ip === '::1' ||
-                       ip === '::ffff:127.0.0.1';
-
-    const isLocalhostHostname = hostname === 'localhost' ||
-                                hostname === '127.0.0.1' ||
-                                hostname === '::1';
-
-    return isLoopback || isLocalhostHostname;
+    return isLoopbackAddress(req?.socket?.remoteAddress);
   }
 
   // Get or create client entry
-  getOrCreateClient(clientId, req) {
+  getOrCreateClient(clientId, req, shortId) {
     const currentConfig = config.get();
 
     if (!currentConfig.clients) {
@@ -33,88 +29,109 @@ class ClientManager {
 
     let client = currentConfig.clients.find(c => c.id === clientId);
 
-    const ip = req.socket.remoteAddress || req.connection.remoteAddress;
+    const ip = req.socket.remoteAddress;
     const userAgent = req.headers['user-agent'] || 'Unknown';
     const now = Date.now();
     const isLocalhost = this.isLocalhost(req);
 
     if (!client) {
       // New client - create entry with default role from config
-      const defaultRole = currentConfig.webServer?.defaultClientRole || 'viewer';
+      const configuredRole = currentConfig.webServer?.defaultClientRole;
+      const defaultRole = VALID_ROLES.includes(configuredRole) ? configuredRole : 'viewer';
       client = {
         id: clientId,
+        shortId: shortId || clientId.substring(0, 6).toUpperCase(),
         role: defaultRole,
-        nickname: isLocalhost ? 'Server' : '', // Default nickname for localhost
+        nickname: isLocalhost ? 'Server' : '', // Default nickname for this computer
         pendingRequest: false,
         firstSeen: now,
         lastSeen: now,
         lastIp: ip,
         userAgent: userAgent,
-        dashboardAccess: {}  // NEW: Per-dashboard role assignments
+        dashboardAccess: {}
       };
 
       currentConfig.clients.push(client);
-      config.update(currentConfig);
-      console.log(`New client registered: ${clientId.substring(0, 6)} from ${ip} with role ${defaultRole}`);
+      console.log(`New client registered: ${client.shortId} from ${ip} with role ${defaultRole}`);
     } else {
-      // Update existing client
       client.lastSeen = now;
       client.lastIp = ip;
       client.userAgent = userAgent;
-
-      // Migration: Add dashboardAccess if missing
       if (!client.dashboardAccess) {
         client.dashboardAccess = {};
       }
-
-      config.update(currentConfig);
     }
 
-    // Override to editor if localhost
+    // The computer running the server is always an editor everywhere. This is
+    // decided only by the connection's address, never by anything the client says.
     if (isLocalhost) {
-      let didUpdate = false;
-      if (client.role !== 'editor') {
-        client.role = 'editor';
-        didUpdate = true;
-      }
-      if (currentConfig.showLayouts && currentConfig.showLayouts.length > 0) {
-        if (!client.dashboardAccess) {
-          client.dashboardAccess = {};
-        }
-        currentConfig.showLayouts.forEach((layout) => {
-          if (client.dashboardAccess[layout.id] !== 'editor') {
-            client.dashboardAccess[layout.id] = 'editor';
-            didUpdate = true;
-          }
-        });
-      }
-      if (didUpdate) {
-        config.update(currentConfig);
-        console.log(`Localhost detected: ${clientId.substring(0, 6)} auto-promoted to editor`);
-      }
+      client.role = 'editor';
+      (currentConfig.showLayouts || []).forEach((layout) => {
+        client.dashboardAccess[layout.id] = 'editor';
+      });
     }
 
+    config.update(currentConfig);
     return client;
   }
 
-  // Mark connection as active
+  // Register one open socket for a client
   setActive(clientId, ws, ip, userAgent) {
+    const existing = this.activeConnections.get(clientId);
+    const sockets = existing ? existing.sockets : new Set();
+    sockets.add(ws);
     this.activeConnections.set(clientId, {
-      ws,
+      sockets,
       lastSeen: Date.now(),
       ip,
       userAgent
     });
   }
 
-  // Remove active connection
-  setInactive(clientId) {
+  // Remove one socket; the client stays active while any other tab is open.
+  // Without a socket argument every connection for the client is forgotten.
+  setInactive(clientId, ws = null) {
+    const existing = this.activeConnections.get(clientId);
+    if (!existing) return;
+    if (ws) {
+      existing.sockets.delete(ws);
+      if (existing.sockets.size > 0) return;
+    }
     this.activeConnections.delete(clientId);
   }
 
   // Get active connection
   getActive(clientId) {
     return this.activeConnections.get(clientId);
+  }
+
+  // Send a message to every open tab of a client
+  sendTo(clientId, message) {
+    const connection = this.activeConnections.get(clientId);
+    if (!connection) return;
+    const payload = JSON.stringify(message);
+    connection.sockets.forEach((socket) => {
+      try {
+        if (socket.readyState === 1) socket.send(payload);
+      } catch (error) {
+        // The socket is closing; its close handler cleans up.
+      }
+    });
+  }
+
+  // Tell a client its current roles (sent after any change to them)
+  sendIdentity(clientId) {
+    const client = (config.get().clients || []).find(c => c.id === clientId);
+    if (!client) return;
+    this.sendTo(clientId, {
+      type: 'authResult',
+      role: client.role,
+      clientId: client.id,
+      shortId: client.shortId,
+      dashboardAccess: client.dashboardAccess || {},
+      isEditorAnywhere: this.isEditorAnywhere(clientId),
+      serverTime: Date.now()
+    });
   }
 
   // Check if client is currently connected
@@ -183,14 +200,12 @@ class ClientManager {
         console.log(`Client approved: ${clientId.substring(0, 6)} promoted to controller on dashboard ${dashboardId}`);
 
         // Notify the client if they're connected
-        const connection = this.getActive(clientId);
-        if (connection && connection.ws) {
-          connection.ws.send(JSON.stringify({
+        this.sendTo(clientId, {
             type: 'dashboardRoleUpdate',
             dashboardId: dashboardId,
             role: 'controller'
-          }));
-        }
+          });
+        this.sendIdentity(clientId);
       } else {
         // Global approval (legacy)
         client.role = 'controller';
@@ -198,13 +213,11 @@ class ClientManager {
         console.log(`Client approved: ${clientId.substring(0, 6)} promoted to controller globally`);
 
         // Notify the client if they're connected
-        const connection = this.getActive(clientId);
-        if (connection && connection.ws) {
-          connection.ws.send(JSON.stringify({
+        this.sendTo(clientId, {
             type: 'roleUpdate',
             role: 'controller'
-          }));
-        }
+          });
+        this.sendIdentity(clientId);
       }
 
       config.update(currentConfig);
@@ -225,13 +238,11 @@ class ClientManager {
       console.log(`Client denied: ${clientId.substring(0, 6)} access request rejected`);
 
       // Notify the client if they're connected
-      const connection = this.getActive(clientId);
-      if (connection && connection.ws) {
-        connection.ws.send(JSON.stringify({
+      this.sendTo(clientId, {
           type: 'accessDenied',
           message: 'Your access request was denied'
-        }));
-      }
+        });
+      this.sendIdentity(clientId);
 
       return true;
     }
@@ -250,14 +261,12 @@ class ClientManager {
       console.log(`Client denied: ${clientId.substring(0, 6)} access request rejected for dashboard ${dashboardId}`);
 
       // Notify the client if they're connected
-      const connection = this.getActive(clientId);
-      if (connection && connection.ws) {
-        connection.ws.send(JSON.stringify({
+      this.sendTo(clientId, {
           type: 'dashboardAccessDenied',
           dashboardId: dashboardId,
           message: 'Your access request was denied for this dashboard'
-        }));
-      }
+        });
+      this.sendIdentity(clientId);
 
       return true;
     }
@@ -278,13 +287,11 @@ class ClientManager {
       config.update(currentConfig);
 
       // Notify the client if they're connected
-      const connection = this.getActive(clientId);
-      if (connection && connection.ws) {
-        connection.ws.send(JSON.stringify({
+      this.sendTo(clientId, {
           type: 'roleUpdate',
           role: role
-        }));
-      }
+        });
+      this.sendIdentity(clientId);
 
       return true;
     }
@@ -298,7 +305,7 @@ class ClientManager {
     const client = currentConfig.clients.find(c => c.id === clientId);
 
     if (client) {
-      client.nickname = nickname;
+      client.nickname = String(nickname ?? '').trim().slice(0, MAX_NICKNAME_LENGTH);
       config.update(currentConfig);
       return true;
     }
@@ -346,6 +353,17 @@ class ClientManager {
     return true;
   }
 
+  // Highest role a client holds anywhere (global or on any dashboard)
+  getHighestRole(clientId) {
+    const client = (config.get().clients || []).find(c => c.id === clientId);
+    if (!client) return 'viewer';
+    const roles = [client.role, ...Object.values(client.dashboardAccess || {})];
+    return roles.reduce(
+      (best, role) => (VALID_ROLES.indexOf(role) > VALID_ROLES.indexOf(best) ? role : best),
+      'viewer'
+    );
+  }
+
   // Get all clients with connection status
   getAllClientsWithStatus() {
     const currentConfig = config.get();
@@ -354,7 +372,7 @@ class ClientManager {
     return clients.map(client => ({
       ...client,
       isActive: this.isActive(client.id),
-      shortId: client.id.substring(0, 6).toUpperCase()
+      shortId: client.shortId || client.id.substring(0, 6).toUpperCase()
     }));
   }
 
@@ -366,8 +384,14 @@ class ClientManager {
 
     // Disconnect if active
     const connection = this.getActive(clientId);
-    if (connection && connection.ws) {
-      connection.ws.close();
+    if (connection) {
+      connection.sockets.forEach((socket) => {
+        try {
+          socket.close();
+        } catch (error) {
+          // Already closed.
+        }
+      });
     }
     this.setInactive(clientId);
 
@@ -414,14 +438,12 @@ class ClientManager {
     config.update(currentConfig);
 
     // Notify the client if they're connected
-    const connection = this.getActive(clientId);
-    if (connection && connection.ws) {
-      connection.ws.send(JSON.stringify({
+    this.sendTo(clientId, {
         type: 'dashboardRoleUpdate',
         dashboardId: dashboardId,
         role: role
-      }));
-    }
+      });
+    this.sendIdentity(clientId);
 
     console.log(`Dashboard access updated: ${clientId.substring(0, 6)} → ${role} for dashboard ${dashboardId.substring(0, 8)}`);
     return true;
@@ -436,6 +458,7 @@ class ClientManager {
 
     delete client.dashboardAccess[dashboardId];
     config.update(currentConfig);
+    this.sendIdentity(clientId);
 
     console.log(`Dashboard access removed: ${clientId.substring(0, 6)} from dashboard ${dashboardId.substring(0, 8)}`);
     return true;
@@ -552,7 +575,7 @@ class ClientManager {
       .map(client => ({
         ...client,
         isActive: this.isActive(client.id),
-        shortId: client.id.substring(0, 6).toUpperCase(),
+        shortId: client.shortId || client.id.substring(0, 6).toUpperCase(),
         dashboardRole: this.getDashboardRole(client.id, dashboardId)
       }));
   }

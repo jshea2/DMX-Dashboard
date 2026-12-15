@@ -1,31 +1,36 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { getClientId } from '../utils/clientIdentity';
-import useWebSocket from '../hooks/useWebSocket';
+import { useWebSocketContext } from '../contexts/WebSocketContext';
 import './DashboardMenu.css';
+import { apiFetch } from '../utils/api';
 
 function DashboardMenu() {
   const navigate = useNavigate();
-  const { isEditorAnywhere } = useWebSocket();
+  const { isEditorAnywhere, shortId, configVersion, dashboardAccess, role } = useWebSocketContext();
   const [dashboards, setDashboards] = useState([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
 
   useEffect(() => {
-    // Fetch accessible dashboards
-    const clientId = getClientId();
-    fetch(`/api/dashboards/accessible?clientId=${clientId}`)
+    // The server only knows this device once the WebSocket has identified it,
+    // so asking earlier would wrongly come back with no dashboards.
+    if (!shortId) return undefined;
+    let cancelled = false;
+
+    apiFetch('/api/dashboards/accessible')
       .then(res => {
         if (!res.ok) throw new Error('Failed to fetch dashboards');
         return res.json();
       })
       .then(data => {
+        if (cancelled) return;
         setDashboards(data);
+        setError(null);
         setLoading(false);
 
         // Auto-redirect based on number of dashboards
-        if (data.length === 0) {
-          // No dashboards - redirect to settings so editor can create one
+        if (data.length === 0 && isEditorAnywhere) {
+          // No dashboards - send an editor to settings to create one
           navigate('/settings', { replace: true });
         } else if (data.length === 1) {
           // Only one dashboard - go directly to it
@@ -33,11 +38,16 @@ function DashboardMenu() {
         }
       })
       .catch(err => {
+        if (cancelled) return;
         console.error('Error fetching dashboards:', err);
         setError(err.message);
         setLoading(false);
       });
-  }, [navigate]);
+
+    return () => {
+      cancelled = true;
+    };
+  }, [navigate, shortId, configVersion, dashboardAccess, role, isEditorAnywhere]);
 
   const getRoleBadge = (role) => {
     const badges = {

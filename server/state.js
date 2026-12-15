@@ -1,5 +1,7 @@
 const config = require('./config');
 
+const { getDefaultValueForComponent, getProfileControls } = require('./defaults');
+
 // Helper to get profile for a fixture
 function getProfile(cfg, fixture) {
   return cfg.fixtureProfiles?.find(p => p.id === fixture.profileId);
@@ -10,83 +12,21 @@ function generateDefaultState() {
   const cfg = config.get();
 
   const fixtures = {};
-  cfg.fixtures.forEach(fixture => {
+  (cfg.fixtures || []).forEach(fixture => {
     const profile = getProfile(cfg, fixture);
     if (!profile) return;
 
     fixtures[fixture.id] = {};
-
-    // Use Control Blocks to generate state keys with default values
-    if (profile.controls) {
-      // New Control Blocks schema
-      profile.controls.forEach(control => {
-        // Apply default values if defined, otherwise use safe fallbacks
-        if (control.defaultValue) {
-          const dv = control.defaultValue;
-
-          if (dv.type === 'rgb') {
-            control.components.forEach(comp => {
-              if (comp.type === 'red') fixtures[fixture.id][comp.name] = (dv.r || 0) * 100;
-              else if (comp.type === 'green') fixtures[fixture.id][comp.name] = (dv.g || 0) * 100;
-              else if (comp.type === 'blue') fixtures[fixture.id][comp.name] = (dv.b || 0) * 100;
-            });
-          } else if (dv.type === 'rgbw') {
-            control.components.forEach(comp => {
-              if (comp.type === 'red') fixtures[fixture.id][comp.name] = (dv.r || 0) * 100;
-              else if (comp.type === 'green') fixtures[fixture.id][comp.name] = (dv.g || 0) * 100;
-              else if (comp.type === 'blue') fixtures[fixture.id][comp.name] = (dv.b || 0) * 100;
-              else if (comp.type === 'white') fixtures[fixture.id][comp.name] = (dv.w || 0) * 100;
-            });
-          } else if (dv.type === 'scalar') {
-            control.components.forEach(comp => {
-              fixtures[fixture.id][comp.name] = (dv.v || 0) * 100;
-            });
-          } else if (dv.type === 'xy') {
-            const hasPanFine = control.components?.some(comp => comp.type === 'panFine');
-            const hasTiltFine = control.components?.some(comp => comp.type === 'tiltFine');
-            const panNormalized = dv.x || 0.5;
-            const tiltNormalized = dv.y || 0.5;
-            const panRaw = Math.round(Math.max(0, Math.min(1, panNormalized)) * 65535);
-            const tiltRaw = Math.round(Math.max(0, Math.min(1, tiltNormalized)) * 65535);
-
-            control.components.forEach(comp => {
-              if (comp.type === 'pan') {
-                fixtures[fixture.id][comp.name] = hasPanFine ? (((panRaw >> 8) / 255) * 100) : (panNormalized * 100);
-              } else if (comp.type === 'panFine') {
-                fixtures[fixture.id][comp.name] = ((panRaw & 0xff) / 255) * 100;
-              } else if (comp.type === 'tilt') {
-                fixtures[fixture.id][comp.name] = hasTiltFine ? (((tiltRaw >> 8) / 255) * 100) : (tiltNormalized * 100);
-              } else if (comp.type === 'tiltFine') {
-                fixtures[fixture.id][comp.name] = ((tiltRaw & 0xff) / 255) * 100;
-              }
-            });
-          }
-        } else {
-          // No default value - use safe fallbacks
-          control.components.forEach(comp => {
-            if (comp.type === 'intensity') {
-              fixtures[fixture.id][comp.name] = 0; // Intensity off
-            } else if (comp.type === 'red' || comp.type === 'green' || comp.type === 'blue') {
-              fixtures[fixture.id][comp.name] = 100; // White (RGB 100,100,100)
-            } else if (comp.type === 'white' || comp.type === 'amber') {
-              fixtures[fixture.id][comp.name] = 100; // Full white/amber
-            } else {
-              fixtures[fixture.id][comp.name] = 0; // Generic channels off
-            }
-          });
-        }
+    getProfileControls(profile).forEach(control => {
+      (control.components || []).forEach(comp => {
+        if (!comp || !comp.name) return;
+        fixtures[fixture.id][comp.name] = getDefaultValueForComponent(control, comp);
       });
-    } else if (profile.channels) {
-      // Legacy fallback (shouldn't happen after migration)
-      console.warn(`[State] Profile ${profile.id} still has old 'channels' schema`);
-      profile.channels.forEach(ch => {
-        fixtures[fixture.id][ch.name] = 0;
-      });
-    }
+    });
   });
 
   const looks = {};
-  cfg.looks.forEach(look => {
+  (cfg.looks || []).forEach(look => {
     looks[look.id] = 0;
   });
 
@@ -168,8 +108,18 @@ class State {
   }
 
   update(updates) {
+    const isObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+    if (!isObject(updates)) return;
+    // Only plain objects are merged; anything else in a section is ignored so a
+    // malformed message cannot corrupt the shared state.
+    ['looks', 'fixtures', 'fixtureHsv', 'cuePlayback', 'overriddenFixtures', 'cueOverrides'].forEach((key) => {
+      if (updates[key] !== undefined && !isObject(updates[key])) {
+        updates = { ...updates, [key]: undefined };
+      }
+    });
+
     if (updates.blackout !== undefined) {
-      this.state.blackout = updates.blackout;
+      this.state.blackout = Boolean(updates.blackout);
     }
 
     if (updates.looks) {
@@ -178,6 +128,7 @@ class State {
 
     if (updates.fixtures) {
       Object.keys(updates.fixtures).forEach(fixtureId => {
+        if (!isObject(updates.fixtures[fixtureId])) return;
         this.state.fixtures[fixtureId] = {
           ...this.state.fixtures[fixtureId],
           ...updates.fixtures[fixtureId]
@@ -197,7 +148,7 @@ class State {
         const nextPlayback = updates.cuePlayback[layoutId];
         if (nextPlayback === null) {
           delete this.state.cuePlayback[layoutId];
-        } else {
+        } else if (isObject(nextPlayback)) {
           this.state.cuePlayback[layoutId] = {
             ...(this.state.cuePlayback[layoutId] || {}),
             ...nextPlayback
@@ -211,7 +162,7 @@ class State {
     if (updates.overriddenFixtures) {
       Object.keys(updates.overriddenFixtures).forEach(fixtureId => {
         const override = updates.overriddenFixtures[fixtureId];
-        if (override === null || override.active === false) {
+        if (!isObject(override) || override.active === false) {
           // Clear override for this fixture
           delete this.state.overriddenFixtures[fixtureId];
         } else {
@@ -226,7 +177,7 @@ class State {
     if (updates.cueOverrides) {
       Object.keys(updates.cueOverrides).forEach(fixtureId => {
         const override = updates.cueOverrides[fixtureId];
-        if (override === null || override.active === false) {
+        if (!isObject(override) || override.active === false) {
           delete this.state.cueOverrides[fixtureId];
         } else {
           this.state.cueOverrides[fixtureId] = override;

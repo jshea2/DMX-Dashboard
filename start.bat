@@ -39,14 +39,14 @@ if not exist "client\build" (
 echo Starting server...
 echo.
 echo The application will be accessible at:
-echo - Local: http://localhost:3001
+echo - Local: http://localhost:3000
 echo.
 
 :: Get local IP address
 for /f "tokens=2 delims=:" %%a in ('ipconfig ^| findstr /c:"IPv4 Address"') do (
     set IP=%%a
     set IP=!IP:~1!
-    echo - Network: http://!IP!:3001
+    echo - Network: http://!IP!:3000
 )
 
 echo.

@@ -1,37 +1,58 @@
-const e131 = require('e131');
 const dgram = require('dgram');
 const os = require('os');
 const crypto = require('crypto');
+const { Packet: SacnPacket, getMulticastGroup, DEFAULT_PORT: SACN_PORT } = require('e131/lib/e131');
 const config = require('./config');
 const dmxEngine = require('./dmxEngine');
 
-// Find the first non-internal IPv4 address for multicast binding
-function getDefaultMulticastInterface() {
+const UNIVERSE_SIZE = 512;
+const MAX_FPS = 44; // DMX512 cannot refresh a full universe faster than this
+const ERROR_LOG_INTERVAL_MS = 5000;
+// Set DMX_DEBUG_OUTPUT=1 to log transmitted channel values (about once a second).
+const DEBUG_OUTPUT = process.env.DMX_DEBUG_OUTPUT === '1';
+
+function getLocalIPv4Addresses() {
+  const addresses = [];
   const interfaces = os.networkInterfaces();
-  for (const name of Object.keys(interfaces)) {
-    for (const iface of interfaces[name]) {
-      if (iface.family === 'IPv4' && !iface.internal) {
-        return iface.address;
-      }
-    }
-  }
-  return null;
+  Object.keys(interfaces).forEach((name) => {
+    (interfaces[name] || []).forEach((iface) => {
+      if (iface.family === 'IPv4') addresses.push({ address: iface.address, internal: iface.internal });
+    });
+  });
+  return addresses;
 }
 
-// Generate a random UUID as a 16-byte buffer for sACN CID
-function generateCID() {
-  return crypto.randomBytes(16);
+// Find the first non-internal IPv4 address for multicast binding
+function getDefaultMulticastInterface() {
+  const external = getLocalIPv4Addresses().find(entry => !entry.internal);
+  return external ? external.address : null;
+}
+
+function isBroadcastAddress(address) {
+  return address === '255.255.255.255' || String(address).endsWith('.255');
 }
 
 class OutputEngine {
   constructor() {
-    this.clients = {};
-    this.packets = {};  // Store packets for reuse (sequence number tracking)
+    this.socket = null;
+    this.socketKey = null;
+    this.packets = {};  // sACN packets are reused so sequence numbers keep counting
     this.interval = null;
+    this.restartTimer = null;
     this.running = false;
-    // Generate a persistent CID for this instance
-    this.cid = generateCID();
-    console.log(`sACN CID generated: ${this.cid.toString('hex').toUpperCase().replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, '$1-$2-$3-$4-$5')}`);
+    this.frameCount = 0;
+    this.lastErrorLogAt = {};
+    // sACN receivers identify a source by its CID, so keep one per run.
+    this.cid = crypto.randomBytes(16);
+  }
+
+  // Log a recurring problem at most once every few seconds, so a persistent
+  // network fault cannot flood the log at the frame rate.
+  reportError(key, message) {
+    const now = Date.now();
+    if (now - (this.lastErrorLogAt[key] || 0) < ERROR_LOG_INTERVAL_MS) return;
+    this.lastErrorLogAt[key] = now;
+    console.error(`[Output] ${message}`);
   }
 
   start() {
@@ -40,16 +61,21 @@ class OutputEngine {
     }
 
     const cfg = config.get();
-    const fps = cfg.network.outputFps || 30;
-    const intervalMs = 1000 / fps;
+    const requestedFps = Number(cfg.network?.outputFps);
+    const fps = Number.isFinite(requestedFps) && requestedFps >= 1 ? Math.min(MAX_FPS, requestedFps) : 30;
 
     this.running = true;
 
     this.interval = setInterval(() => {
-      this.sendFrame();
-    }, intervalMs);
+      // One bad frame must never take the whole server down mid-show.
+      try {
+        this.sendFrame();
+      } catch (error) {
+        this.reportError('frame', `Frame failed: ${error.message}`);
+      }
+    }, 1000 / fps);
 
-    console.log(`Output engine started at ${fps} fps`);
+    console.log(`Output engine started at ${fps} fps (${cfg.network?.protocol})`);
   }
 
   stop() {
@@ -57,265 +83,187 @@ class OutputEngine {
       clearInterval(this.interval);
       this.interval = null;
     }
+    if (this.restartTimer) {
+      clearTimeout(this.restartTimer);
+      this.restartTimer = null;
+    }
+    this.closeSocket();
+    this.packets = {};
+    this.running = false;
+    console.log('Output engine stopped');
+  }
 
-    // Close all clients/sockets properly
-    Object.entries(this.clients).forEach(([key, client]) => {
-      try {
-        if (client) {
-          if (key.startsWith('artnet_') && client.close) {
-            // dgram socket - unref first to allow process to exit
-            client.unref();
-            client.close();
-            console.log(`Closed Art-Net socket: ${key}`);
-          } else if (key.startsWith('sacn_') && client.close) {
-            client.close();
-            console.log(`Closed sACN client: ${key}`);
-          }
-        }
-      } catch (err) {
-        console.error(`Error closing ${key}:`, err.message);
+  closeSocket() {
+    if (!this.socket) return;
+    const socket = this.socket;
+    this.socket = null;
+    this.socketKey = null;
+    try {
+      socket.removeAllListeners('error');
+      socket.on('error', () => {});
+      socket.close();
+    } catch (error) {
+      // Already closed.
+    }
+  }
+
+  // One UDP socket carries every universe. It is rebuilt only when the
+  // settings that affect it change.
+  getSocket(protocol, requestedBindAddress, multicast) {
+    const key = `${protocol}|${requestedBindAddress || ''}|${multicast ? 'm' : 'u'}`;
+    if (this.socket && this.socketKey === key) return this.socket;
+    this.closeSocket();
+
+    // A bind address saved on another machine, or before the network changed,
+    // would otherwise fail silently. Fall back to the default interface and say so.
+    let bindAddress = requestedBindAddress || '';
+    if (bindAddress && !getLocalIPv4Addresses().some(entry => entry.address === bindAddress)) {
+      this.reportError('bind', `Output interface ${bindAddress} is not on this computer; using the default interface instead. Update it in Settings > Network.`);
+      bindAddress = '';
+    }
+
+    const socket = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    socket.on('error', (error) => {
+      this.reportError('socket', `Network output error: ${error.message}`);
+      if (this.socket === socket) {
+        // Drop it; the next frame builds a fresh socket.
+        this.closeSocket();
       }
     });
 
-    this.clients = {};
-    this.packets = {};  // Clear cached packets
-    this.running = false;
-    console.log('Output engine stopped');
+    const multicastInterface = bindAddress || getDefaultMulticastInterface();
+    socket.bind(0, bindAddress || undefined, () => {
+      try {
+        socket.setBroadcast(true);
+        if (protocol === 'sacn' && multicast) {
+          socket.setMulticastTTL(64);
+          if (multicastInterface) socket.setMulticastInterface(multicastInterface);
+        }
+        console.log(`[Output] ${protocol} sending from ${bindAddress || 'default interface'}`);
+      } catch (error) {
+        this.reportError('socket-options', `Could not configure network output: ${error.message}`);
+      }
+    });
+    // Never let the output socket alone keep the process alive at shutdown.
+    socket.unref();
+
+    this.socket = socket;
+    this.socketKey = key;
+    return socket;
+  }
+
+  send(socket, buffer, port, host, label) {
+    socket.send(buffer, port, host, (error) => {
+      if (error) {
+        this.reportError(`send:${label}`, `${label} send failed: ${error.message}`);
+      }
+    });
   }
 
   sendFrame() {
     const cfg = config.get();
     const universes = dmxEngine.computeOutput();
+    this.frameCount += 1;
 
     if (cfg.network.protocol === 'sacn') {
-      this.sendSACN(universes);
+      this.sendSACN(cfg, universes);
     } else if (cfg.network.protocol === 'artnet') {
-      this.sendArtNet(universes);
+      this.sendArtNet(cfg, universes);
+    }
+
+    if (DEBUG_OUTPUT && this.frameCount % 30 === 0) {
+      Object.keys(universes).forEach((key) => {
+        const active = [];
+        universes[key].forEach((value, index) => {
+          if (value > 0) active.push(`${index + 1}=${value}`);
+        });
+        console.log(`[Output debug] ${key}: ${active.join(' ') || 'all zero'}`);
+      });
     }
   }
 
-  sendSACN(universes) {
-    const cfg = config.get();
-    const sacnCfg = cfg.network.sacn;
+  getSacnPacket(key, universe) {
+    if (!this.packets[key]) {
+      const packet = new SacnPacket(UNIVERSE_SIZE);
+      packet.setCID(this.cid);
+      packet.setSourceName('DMX Dashboard');
+      packet.setUniverse(universe);
+      this.packets[key] = packet;
+    }
+    return this.packets[key];
+  }
 
-    Object.keys(universes).forEach(universeNum => {
-      const universeInt = parseInt(universeNum);
-      const dmxData = universes[universeNum];
+  sendSACN(cfg, universes) {
+    const sacnCfg = cfg.network.sacn || {};
+    const multicast = sacnCfg.multicast !== false;
+    const destinations = Array.isArray(sacnCfg.unicastDestinations)
+      ? sacnCfg.unicastDestinations.filter(dest => typeof dest === 'string' && dest.trim())
+      : [];
+    const requestedPriority = Number(sacnCfg.priority);
+    const priority = Number.isInteger(requestedPriority) && requestedPriority >= 0 && requestedPriority <= 200
+      ? requestedPriority
+      : 100;
 
-      // Validate universe range (sACN requires 1-63999)
-      if (universeInt < 1 || universeInt > 63999) {
-        console.error(`sACN: Invalid universe ${universeInt} (must be 1-63999), skipping`);
-        return;
+    if (!multicast && destinations.length === 0) {
+      if (Object.keys(universes).length > 0) {
+        this.reportError('sacn-dest', 'sACN is set to unicast but no destinations are configured');
       }
+      return;
+    }
 
-      if (sacnCfg.multicast) {
-        // Multicast mode: one client per universe
-        const clientKey = `sacn_${universeNum}`;
-        if (!this.clients[clientKey]) {
-          const client = new e131.Client(universeInt);
-          
-          // Set multicast interface to ensure packets go out the correct network interface
-          // Use configured bindAddress, or auto-detect the first external interface
-          const multicastInterface = sacnCfg.bindAddress || getDefaultMulticastInterface();
-          if (multicastInterface && client._socket) {
-            // Bind the socket first (required before setting multicast options)
-            client._socket.bind(0, multicastInterface, () => {
-              try {
-                client._socket.setMulticastTTL(64);
-                client._socket.setMulticastInterface(multicastInterface);
-                console.log(`sACN multicast interface set to: ${multicastInterface}`);
-              } catch (err) {
-                console.error(`Failed to set multicast interface: ${err.message}`);
-              }
-            });
-          }
-          
-          this.clients[clientKey] = client;
-          const multicastAddr = `239.255.${Math.floor(universeInt / 256)}.${universeInt % 256}`;
-          console.log(`sACN multicast client created for universe ${universeInt} → ${multicastAddr}:5568`);
-        }
+    const socket = this.getSocket('sacn', sacnCfg.bindAddress, multicast);
+    const usedPackets = new Set();
 
-        const client = this.clients[clientKey];
-        
-        // Reuse packet for proper sequence number tracking
-        if (!this.packets[clientKey]) {
-          const packet = client.createPacket(512);
-          packet.setCID(this.cid);
-          packet.setSourceName('DMX Dashboard');
-          packet.setUniverse(universeInt);
-          this.packets[clientKey] = packet;
-        }
-        
-        const packet = this.packets[clientKey];
+    Object.keys(universes).forEach(universeKey => {
+      const universe = Number(universeKey);
+      // sACN universes are 1-63999. Anything else (such as an Art-Net key) is skipped.
+      if (!Number.isInteger(universe) || universe < 1 || universe > 63999) return;
+      const dmxData = universes[universeKey];
+      const targets = multicast ? [getMulticastGroup(universe)] : destinations;
+
+      targets.forEach(host => {
+        const packetKey = `${universe}|${host}`;
+        usedPackets.add(packetKey);
+        const packet = this.getSacnPacket(packetKey, universe);
         const slotsData = packet.getSlotsData();
-
-        for (let i = 0; i < 512; i++) {
-          slotsData[i] = dmxData[i];
+        for (let i = 0; i < UNIVERSE_SIZE; i++) {
+          slotsData[i] = dmxData[i] || 0;
         }
-
-        const priority = sacnCfg.priority !== undefined ? sacnCfg.priority : 100;
         packet.setPriority(priority);
-        
-        // Increment sequence number for each frame
+        this.send(socket, Buffer.from(packet.getBuffer()), SACN_PORT, host, `sACN universe ${universe} to ${host}`);
+        // A copy was sent, so advancing here gives each frame the next
+        // sequence number exactly once.
         packet.incrementSequenceNumber();
+      });
+    });
 
-        // Log non-zero channels for debugging
-        const nonZeroChannels = [];
-        for (let i = 0; i < dmxData.length; i++) {
-          if (dmxData[i] > 0) {
-            nonZeroChannels.push(`Ch${i + 1}=${dmxData[i]}`);
-          }
-        }
-
-        if (nonZeroChannels.length > 0) {
-          const multicastAddr = `239.255.${Math.floor(universeInt / 256)}.${universeInt % 256}`;
-          console.log(`[sACN TX] → ${multicastAddr}:5568 | Universe:${universeInt} Priority:${priority} | ${nonZeroChannels.join(', ')}`);
-        }
-
-        client.send(packet, (err) => {
-          if (err) {
-            console.error(`sACN multicast send error (universe ${universeInt}):`, err.message);
-          }
-        });
-      } else {
-        // Unicast mode: one client per universe+destination pair
-        if (!sacnCfg.unicastDestinations || sacnCfg.unicastDestinations.length === 0) {
-          console.warn(`sACN configured for unicast but no destinations specified for universe ${universeInt}`);
-          return;
-        }
-
-        sacnCfg.unicastDestinations.forEach(dest => {
-          const clientKey = `sacn_${universeNum}_${dest}`;
-          if (!this.clients[clientKey]) {
-            // Create unicast client with destination host (pass IP as first arg)
-            this.clients[clientKey] = new e131.Client(dest);
-            console.log(`sACN unicast client created for universe ${universeInt} → ${dest}:5568`);
-          }
-
-          const client = this.clients[clientKey];
-          
-          // Reuse packet for proper sequence number tracking
-          if (!this.packets[clientKey]) {
-            const packet = client.createPacket(512);
-            packet.setCID(this.cid);
-            packet.setSourceName('DMX Dashboard');
-            packet.setUniverse(universeInt);
-            this.packets[clientKey] = packet;
-          }
-          
-          const packet = this.packets[clientKey];
-          const slotsData = packet.getSlotsData();
-
-          for (let i = 0; i < 512; i++) {
-            slotsData[i] = dmxData[i];
-          }
-
-          const priority = sacnCfg.priority !== undefined ? sacnCfg.priority : 100;
-          packet.setPriority(priority);
-          
-          // Increment sequence number for each frame
-          packet.incrementSequenceNumber();
-
-          // Log non-zero channels for debugging
-          const nonZeroChannels = [];
-          for (let i = 0; i < dmxData.length; i++) {
-            if (dmxData[i] > 0) {
-              nonZeroChannels.push(`Ch${i + 1}=${dmxData[i]}`);
-            }
-          }
-
-          if (nonZeroChannels.length > 0) {
-            console.log(`[sACN TX] → ${dest}:5568 | Universe:${universeInt} Priority:${priority} | ${nonZeroChannels.join(', ')}`);
-          }
-
-          client.send(packet, (err) => {
-            if (err) {
-              console.error(`sACN unicast send error (universe ${universeInt} to ${dest}):`, err.message);
-            }
-          });
-        });
-      }
+    Object.keys(this.packets).forEach(key => {
+      if (!usedPackets.has(key)) delete this.packets[key];
     });
   }
 
-  sendArtNet(universes) {
-    const cfg = config.get();
-    const artnetCfg = cfg.network.artnet;
+  sendArtNet(cfg, universes) {
+    const artnetCfg = cfg.network.artnet || {};
+    const requestedPort = Number(artnetCfg.port);
+    const port = Number.isInteger(requestedPort) && requestedPort > 0 && requestedPort < 65536 ? requestedPort : 6454;
+    const destination = artnetCfg.destination || '255.255.255.255';
+    const socket = this.getSocket('artnet', artnetCfg.bindAddress, isBroadcastAddress(destination));
 
     Object.keys(universes).forEach(universeKey => {
-      const dmxData = universes[universeKey];
-
-      // Parse Art-Net addressing from key (format: artnet_net_subnet_universe)
-      let net = 0, subnet = 0, universe = 0;
-      if (universeKey.startsWith('artnet_')) {
-        const parts = universeKey.split('_');
-        net = parseInt(parts[1]) || 0;
-        subnet = parseInt(parts[2]) || 0;
-        universe = parseInt(parts[3]) || 0;
-      }
-
-      // Create Art-Net packet
-      const packet = this.createArtNetPacket(net, subnet, universe, dmxData);
-
-      // Create or reuse UDP socket
-      const clientKey = `artnet_socket_${universeKey}`;
-      if (!this.clients[clientKey]) {
-        const socket = dgram.createSocket('udp4');
-
-        // Bind to specific interface if specified
-        if (artnetCfg.bindAddress) {
-          socket.bind(0, artnetCfg.bindAddress, () => {
-            console.log(`Art-Net bound to interface: ${artnetCfg.bindAddress}`);
-            // Enable broadcast after binding completes
-            if (artnetCfg.destination === '255.255.255.255' ||
-                artnetCfg.destination.endsWith('.255')) {
-              socket.setBroadcast(true);
-            }
-          });
-        } else {
-          // No specific bind address - bind to default and enable broadcast
-          socket.bind(() => {
-            // Enable broadcast after binding
-            if (artnetCfg.destination === '255.255.255.255' ||
-                artnetCfg.destination.endsWith('.255')) {
-              socket.setBroadcast(true);
-            }
-          });
-        }
-
-        // Store socket
-        this.clients[clientKey] = socket;
-        console.log(`Art-Net client created for Net:${net} Sub:${subnet} Univ:${universe}`);
-      }
-
-      const socket = this.clients[clientKey];
-      const port = artnetCfg.port || 6454;
-      const destination = artnetCfg.destination || '255.255.255.255';
-
-      // Log non-zero channels for debugging
-      const nonZeroChannels = [];
-      for (let i = 0; i < dmxData.length; i++) {
-        if (dmxData[i] > 0) {
-          nonZeroChannels.push(`Ch${i + 1}=${dmxData[i]}`);
-        }
-      }
-
-      if (nonZeroChannels.length > 0) {
-        const portAddress = ((net & 0x7F) << 8) | ((subnet & 0x0F) << 4) | (universe & 0x0F);
-        console.log(`[Art-Net TX] → ${destination}:${port} | Net:${net} Sub:${subnet} Univ:${universe} (Port:${portAddress}) | ${nonZeroChannels.join(', ')}`);
-      }
-
-      socket.send(packet, port, destination, (err) => {
-        if (err) {
-          console.error('Art-Net send error:', err);
-        }
-      });
+      // Keys look like artnet_<net>_<subnet>_<universe>; anything else is not Art-Net.
+      const match = /^artnet_(\d+)_(\d+)_(\d+)$/.exec(universeKey);
+      if (!match) return;
+      const net = Number(match[1]);
+      const subnet = Number(match[2]);
+      const universe = Number(match[3]);
+      const packet = this.createArtNetPacket(net, subnet, universe, universes[universeKey]);
+      this.send(socket, packet, port, destination, `Art-Net ${net}/${subnet}/${universe}`);
     });
   }
 
   createArtNetPacket(net, subnet, universe, dmxData) {
     // Art-Net packet structure
-    const packet = Buffer.alloc(18 + 512);
+    const packet = Buffer.alloc(18 + UNIVERSE_SIZE);
 
     // Header
     packet.write('Art-Net\0', 0, 8);
@@ -337,19 +285,21 @@ class OutputEngine {
     packet.writeUInt16LE(portAddress, 14);
 
     // Length (512 in big-endian)
-    packet.writeUInt16BE(512, 16);
+    packet.writeUInt16BE(UNIVERSE_SIZE, 16);
 
     // DMX data
-    for (let i = 0; i < 512; i++) {
-      packet.writeUInt8(dmxData[i], 18 + i);
+    for (let i = 0; i < UNIVERSE_SIZE; i++) {
+      packet[18 + i] = dmxData[i] || 0;
     }
 
     return packet;
   }
 
+  // Several config saves in quick succession collapse into one restart.
   restart() {
     this.stop();
-    setTimeout(() => {
+    this.restartTimer = setTimeout(() => {
+      this.restartTimer = null;
       this.start();
     }, 100);
   }

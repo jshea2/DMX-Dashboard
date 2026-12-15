@@ -8,6 +8,8 @@ client/build/
 # Configuration (optional - remove if you want to track config)
 server/config.json
 server/config.backup.json
+server/config.json.bak
+server/config.json.corrupt-*
 
 # Logs
 *.log

@@ -18,7 +18,7 @@
 4. **Connect from Phone/Tablet**
    - Connect to the same WiFi as the PC
    - Open browser and go to the Network URL
-   - Example: `http://192.168.1.100:3001`
+   - Example: `http://192.168.1.100:3000`
 
 ## Daily Use
 
@@ -39,14 +39,14 @@
 
 The Network URL is shown when you run `start.bat`. It looks like:
 ```
-Network: http://192.168.1.XXX:3001
+Network: http://192.168.1.XXX:3000
 ```
 
 If you miss it, you can find your PC's IP address:
 1. Open Command Prompt
 2. Type: `ipconfig`
 3. Look for "IPv4 Address" under your WiFi adapter
-4. Add `:3001` to the end
+4. Add `:3000` to the end
 
 ## Firewall Setup
 
@@ -69,7 +69,7 @@ If you can't connect from your phone:
 - Check Windows Firewall (see above)
 - Use Network URL, not localhost
 
-**"Port 3001 in use"**
+**"Port 3000 in use"**
 - Close any other applications using that port
 - Or edit `server/server.js` and change the PORT number
 

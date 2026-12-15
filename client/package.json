@@ -4,8 +4,6 @@
   "private": true,
   "proxy": "http://127.0.0.1:2996",
   "dependencies": {
-    "concurrently": "^9.2.1",
-    "nodemon": "^3.1.11",
     "qrcode": "^1.5.4",
     "qrcode.react": "^4.2.0",
     "react": "^18.2.0",
@@ -14,7 +12,7 @@
     "react-scripts": "5.0.1"
   },
   "scripts": {
-    "start": "PORT=3001 react-scripts start",
+    "start": "react-scripts start",
     "build": "react-scripts build",
     "test": "react-scripts test",
     "eject": "react-scripts eject"

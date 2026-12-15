@@ -122,7 +122,8 @@ App.js
 ### Change Server Port
 File: `server/server.js`
 ```javascript
-const PORT = process.env.PORT || 3001; // Change 3001 to desired port
+// The port comes from Settings > Network ("server.port" in config.json, default 3000).
+// Override it for one run with the DMX_SERVER_PORT environment variable.
 ```
 
 ### Add a New Look

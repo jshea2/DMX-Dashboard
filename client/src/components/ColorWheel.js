@@ -37,7 +37,13 @@ const ColorWheel = ({
   // Internal HSV state - ref is source of truth for current values
   const internalHSVRef = useRef({ h: 0, s: 0, v: 0 });
   const [renderTrigger, setRenderTrigger] = useState(0);
-  const isUpdatingFromProps = useRef(false);
+  // True while the pointer is down on the wheel. Prop sync is ignored only
+  // during that time; the latest props are applied when the drag ends.
+  const isDraggingRef = useRef(false);
+  const pendingEmitRef = useRef(null);
+  const emitFrameRef = useRef(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
   const lastRgbRatioRef = useRef(null);
 
   // Track if user has ever set H/S manually
@@ -54,8 +60,8 @@ const ColorWheel = ({
 
   // Sync from props
   useEffect(() => {
-    if (isUpdatingFromProps.current) {
-      console.log('[ColorWheel] Skipping prop sync - currently updating from local change');
+    if (isDraggingRef.current) {
+      // The user is dragging the wheel; this effect re-runs when the drag ends.
       return;
     }
 
@@ -66,21 +72,16 @@ const ColorWheel = ({
       h = hue;
       s = sat;
       v = brightness;
-      console.log(`[ColorWheel HSV] Props changed: HSV(${h.toFixed(1)}, ${s.toFixed(1)}, ${v.toFixed(1)})`);
     } else {
       // RGB mode: Convert RGB to HSV
       const hsv = rgbToHsv(red, green, blue);
       h = hsv.h;
       s = hsv.s;
       v = hsv.v;
-      console.log(`[ColorWheel RGB] Props changed: RGB(${red}, ${green}, ${blue}) -> HSV(${h.toFixed(1)}, ${s.toFixed(1)}, ${v.toFixed(1)})`);
     }
-
-    console.log(`[ColorWheel] Current internal: HSV(${internalHSVRef.current.h.toFixed(1)}, ${internalHSVRef.current.s.toFixed(1)}, ${internalHSVRef.current.v.toFixed(1)})`);
 
     // If saturation is 0 with brightness > 0 (white), reset to center
     if (s === 0 && v > 0) {
-      console.log('[ColorWheel] ✅ Saturation is 0 (clear button or white), resetting to center');
       hasUserSetColor.current = false;
       internalHSVRef.current.h = 0;
       internalHSVRef.current.s = 0;
@@ -104,7 +105,6 @@ const ColorWheel = ({
         return;
       }
       // HSV mode: Always sync from props (no conversion drift)
-      console.log('[ColorWheel HSV] Syncing from props (no conversion issues)');
       internalHSVRef.current.h = h;
       internalHSVRef.current.s = s;
       internalHSVRef.current.v = v;
@@ -136,48 +136,77 @@ const ColorWheel = ({
       // RGB mode: Only update H and S if user hasn't set color (prevent conversion drift)
       // Avoid hue snaps at very low brightness values.
       if (!isBrightnessOnly && !comingFromBlack && (syncHueSatFromProps || !hasUserSetColor.current) && v > 1 && s > 0) {
-        console.log('[ColorWheel RGB] User has not set color yet, initializing H and S from props');
         internalHSVRef.current.h = h;
         internalHSVRef.current.s = s;
         setRenderTrigger(t => t + 1);
-      } else {
-        console.log('[ColorWheel RGB] User has set color, NOT updating H and S from props (prevents conversion drift)');
       }
       // Always update brightness from props
       internalHSVRef.current.v = v;
     }
-  }, [mode, red, green, blue, hue, sat, brightness]);
+  }, [mode, red, green, blue, hue, sat, brightness, lockHueSat, syncHueSatFromProps, isDragging]);
 
-  // Helper to update color and notify parent
-  const updateColor = useCallback((h, s, v, triggerRender = true) => {
-    console.log(`[ColorWheel] updateColor called: h=${h.toFixed(1)}, s=${s.toFixed(1)}, v=${v.toFixed(1)}, triggerRender=${triggerRender}, mode=${mode}`);
-
-    // Update ref
-    internalHSVRef.current = { h, s, v };
-
+  // Notify the parent of a colour (HSV or RGB depending on mode)
+  const emitChange = useCallback((h, s, v) => {
+    const notify = onChangeRef.current;
+    if (typeof notify !== 'function') return;
     if (mode === 'hsv') {
       // HSV mode: Send HSV values directly (no conversion)
-      console.log(`[ColorWheel HSV] Sending HSV(${h.toFixed(1)}, ${s.toFixed(1)}, ${v.toFixed(1)}) to parent`);
-      onChange(h, s, v);
+      notify(h, s, v);
     } else {
       // RGB mode: Convert HSV to RGB before sending
       const rgb = hsvToRgb(h, s, v);
-      console.log(`[ColorWheel RGB] Sending RGB(${rgb.r}, ${rgb.g}, ${rgb.b}) to parent`);
-      onChange(rgb.r, rgb.g, rgb.b);
+      notify(rgb.r, rgb.g, rgb.b);
     }
+  }, [mode]);
 
-    // Block prop updates briefly
-    isUpdatingFromProps.current = true;
-    setTimeout(() => {
-      isUpdatingFromProps.current = false;
-    }, 100);
+  // Send the most recent pending colour now (used once per frame and on pointer up)
+  const flushPendingEmit = useCallback(() => {
+    if (emitFrameRef.current !== null) {
+      cancelAnimationFrame(emitFrameRef.current);
+      emitFrameRef.current = null;
+    }
+    const pending = pendingEmitRef.current;
+    if (!pending) return;
+    pendingEmitRef.current = null;
+    emitChange(pending.h, pending.s, pending.v);
+  }, [emitChange]);
+
+  // Helper to update color and notify parent.
+  // coalesce=true batches notifications to one per animation frame (wheel drags).
+  const updateColor = useCallback((h, s, v, triggerRender = true, coalesce = false) => {
+    // Update ref
+    internalHSVRef.current = { h, s, v };
+
+    if (coalesce) {
+      pendingEmitRef.current = { h, s, v };
+      if (emitFrameRef.current === null) {
+        emitFrameRef.current = requestAnimationFrame(() => {
+          emitFrameRef.current = null;
+          flushPendingEmit();
+        });
+      }
+    } else {
+      // Drop any older pending value so it cannot land after this one.
+      if (emitFrameRef.current !== null) {
+        cancelAnimationFrame(emitFrameRef.current);
+        emitFrameRef.current = null;
+      }
+      pendingEmitRef.current = null;
+      emitChange(h, s, v);
+    }
 
     // Only trigger re-render if H or S changed (not just V)
     if (triggerRender) {
-      console.log('[ColorWheel] Triggering re-render');
       setRenderTrigger(t => t + 1);
     }
-  }, [mode, onChange]);
+  }, [emitChange, flushPendingEmit]);
+
+  useEffect(() => () => {
+    if (emitFrameRef.current !== null) {
+      cancelAnimationFrame(emitFrameRef.current);
+      emitFrameRef.current = null;
+    }
+  }, []);
 
   // Track actual rendered size for responsive positioning
   useEffect(() => {
@@ -381,13 +410,13 @@ const ColorWheel = ({
 
     // Mark that user has manually set color
     hasUserSetColor.current = true;
-    console.log('[ColorWheel] User manually set color on wheel');
 
-    updateColor(h, s, internalHSVRef.current.v);
+    updateColor(h, s, internalHSVRef.current.v, true, true);
   }, [disabled, updateColor, wheelSize]);
 
   const handleMouseDown = useCallback((event) => {
     if (disabled) return;
+    isDraggingRef.current = true;
     setIsDragging(true);
     handleInteraction(event);
   }, [disabled, handleInteraction]);
@@ -401,8 +430,11 @@ const ColorWheel = ({
   }, [isDragging, disabled, handleInteraction]);
 
   const handleMouseUp = useCallback(() => {
+    // Always deliver the final position, then let prop sync resume.
+    flushPendingEmit();
+    isDraggingRef.current = false;
     setIsDragging(false);
-  }, []);
+  }, [flushPendingEmit]);
 
   // Add global mouse/touch event listeners
   useEffect(() => {
@@ -411,12 +443,14 @@ const ColorWheel = ({
       window.addEventListener('mouseup', handleMouseUp);
       window.addEventListener('touchmove', handleMouseMove, { passive: false });
       window.addEventListener('touchend', handleMouseUp);
+      window.addEventListener('touchcancel', handleMouseUp);
 
       return () => {
         window.removeEventListener('mousemove', handleMouseMove);
         window.removeEventListener('mouseup', handleMouseUp);
         window.removeEventListener('touchmove', handleMouseMove);
         window.removeEventListener('touchend', handleMouseUp);
+        window.removeEventListener('touchcancel', handleMouseUp);
       };
     }
   }, [isDragging, handleMouseMove, handleMouseUp]);
@@ -441,6 +475,8 @@ const ColorWheel = ({
             width={wheelSize}
             height={wheelSize}
             className={`colorwheel-wheel${hasManualValue ? ' colorwheel-manual' : ''}`}
+            role="img"
+            aria-label="Color wheel (hue and saturation)"
             onMouseDown={handleMouseDown}
             onTouchStart={handleMouseDown}
             style={{
@@ -468,6 +504,7 @@ const ColorWheel = ({
         <div style={{ width: '100%', maxWidth: sliderMaxWidth }}>
           <Slider
             label=""
+            ariaLabel="Brightness"
             value={internalHSVRef.current.v}
             onChange={handleBrightnessChange}
             min={0}

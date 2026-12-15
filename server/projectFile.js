@@ -37,7 +37,9 @@ const mergeProjectIntoConfig = (baseConfig = {}, projectConfig = {}) => {
     }
   });
 
-  mergedConfig.clients = [];
+  // Known devices and their roles belong to this installation, not to the
+  // project, so loading a project keeps them (taken from baseConfig above).
+  if (!Array.isArray(mergedConfig.clients)) mergedConfig.clients = [];
   return mergedConfig;
 };
 

@@ -6,6 +6,7 @@ import ColorWheel from '../components/ColorWheel';
 import ConnectedUsers from '../components/ConnectedUsers';
 import { rgbToHsv, hsvToRgb } from '../utils/color';
 import dashboardLogo from '../assets/dashboard-logo.png';
+import { apiFetch } from '../utils/api';
 
 const LOOK_COLOR_MAP = {
   purple: '#9b4ae2',
@@ -55,6 +56,13 @@ const formatCueNumber = (value) => {
     .replace(/(\.\d*?)0+$/, '$1');
 };
 
+// Normalized (0-1) default with a fallback that still honours an explicit 0.
+const normalizedDefaultOr = (rawValue, fallback) => {
+  if (rawValue === null || rawValue === undefined || rawValue === '') return fallback;
+  const numeric = Number(rawValue);
+  return Number.isFinite(numeric) ? numeric : fallback;
+};
+
 const cloneLinkPayloadValue = (value) => {
   if (value === null || value === undefined) return value;
   if (Array.isArray(value)) return [...value];
@@ -62,9 +70,9 @@ const cloneLinkPayloadValue = (value) => {
   return value;
 };
 
-// HTP Metadata Hook - computes which looks control which channels
-const useHTPMetadata = (state, config, channelOverrides, frozenChannels = {}) => {
-  return useMemo(() => {
+// HTP metadata - computes which looks control which channels.
+// nowMs must be on the server's clock (cue transition timestamps are server time).
+const computeHTPMetadata = (state, config, channelOverrides, frozenChannels = {}, nowMs = Date.now()) => {
     const metadata = {}; // { 'fixtureId.channelName': { winners: [], contributors: [] } }
     const channelsToRelease = []; // Track channels that should be released from frozen state
 
@@ -74,7 +82,6 @@ const useHTPMetadata = (state, config, channelOverrides, frozenChannels = {}) =>
     const fixtures = (config.fixtures || []).filter(f => f);
 
     const activeCueSnapshots = [];
-    const nowMs = Date.now();
     const cuePlaybackByDashboard = state?.cuePlayback || {};
     const cueLists = config?.cueLists || [];
     const layoutsById = new Map((config?.showLayouts || []).map(layout => [layout.id, layout]));
@@ -184,8 +191,8 @@ const useHTPMetadata = (state, config, channelOverrides, frozenChannels = {}) =>
       } else if (defaultVal.type === 'xy') {
         const hasPanFine = control.components?.some(comp => comp.type === 'panFine');
         const hasTiltFine = control.components?.some(comp => comp.type === 'tiltFine');
-        const panNormalized = defaultVal.x || 0.5;
-        const tiltNormalized = defaultVal.y || 0.5;
+        const panNormalized = normalizedDefaultOr(defaultVal.x, 0.5);
+        const tiltNormalized = normalizedDefaultOr(defaultVal.y, 0.5);
 
         if (component.type === 'pan') {
           if (hasPanFine) {
@@ -392,14 +399,28 @@ const useHTPMetadata = (state, config, channelOverrides, frozenChannels = {}) =>
     });
 
     return { metadata, channelsToRelease };
-  }, [state, config, channelOverrides, frozenChannels]);
+};
+
+// HTP Metadata Hook
+const useHTPMetadata = (state, config, channelOverrides, frozenChannels, getNow) => {
+  return useMemo(
+    () => computeHTPMetadata(state, config, channelOverrides, frozenChannels, getNow()),
+    [state, config, channelOverrides, frozenChannels, getNow]
+  );
 };
 
 const Dashboard = () => {
   const navigate = useNavigate();
   const { urlSlug } = useParams();
-  const { state, sendUpdate, connected, role, shortId, requestAccess, activeClients, getDashboardRole, isEditorAnywhere, configVersion, hsvCache, setFixtureHsv, resetFixtureHsv } = useWebSocketContext();
+  const { state, sendUpdate, connected, role, shortId, requestAccess, activeClients, getDashboardRole, isEditorAnywhere, configVersion, hsvCache, setFixtureHsv, resetFixtureHsv, serverNow } = useWebSocketContext();
+  // Cue transition timestamps live on the server's clock; never use the local wall clock for them.
+  const getNow = useCallback(
+    () => (typeof serverNow === 'function' ? serverNow() : Date.now()),
+    [serverNow]
+  );
   const [config, setConfig] = useState(null);
+  const [configLoadError, setConfigLoadError] = useState('');
+  const [dashboardError, setDashboardError] = useState('');
   const [activeLayout, setActiveLayout] = useState(null);
   const [recordingLook, setRecordingLook] = useState(null);
   const [recordingCueId, setRecordingCueId] = useState(null);
@@ -418,9 +439,7 @@ const Dashboard = () => {
   const [cueTransitioning, setCueTransitioning] = useState(false);
   const [cueTransitionProgress, setCueTransitionProgress] = useState(0);
   const [channelOverrides, setChannelOverrides] = useState({});
-  const [manuallyAdjusted, setManuallyAdjusted] = useState({});  // Tracks channels manually touched
   const [frozenChannels, setFrozenChannels] = useState({});  // Tracks frozen values after recording {key: frozenValue}
-  const [accessDenied, setAccessDenied] = useState(false);
   const [dashboardRole, setDashboardRole] = useState('viewer');
   const [showFixtureEditor, setShowFixtureEditor] = useState(false);
   const [fixtureEditorSectionId, setFixtureEditorSectionId] = useState(null);
@@ -443,10 +462,23 @@ const Dashboard = () => {
   const lastHsvByFixtureRef = useRef({});
   const lastToggleOnBrightnessRef = useRef({});
   const pendingClearRef = useRef(new Set());
-  const cueTransitionTimerRef = useRef(null);
   const cueProgressFrameRef = useRef(null);
   const cueTransitionStartRef = useRef(0);
   const cueTransitionDurationRef = useRef(0);
+  const cueTransitionKeyRef = useRef(null);
+  const cueTransitionProgressRef = useRef(0);
+  const cueProgressLastPaintRef = useRef(0);
+  const configRequestSeqRef = useRef(0);
+  const hasLoadedConfigRef = useRef(false);
+  const getDashboardRoleRef = useRef(getDashboardRole);
+  getDashboardRoleRef.current = getDashboardRole;
+  const roleRef = useRef(role);
+  roleRef.current = role;
+  const recordLookTimerRef = useRef(null);
+  const recordCueTimerRef = useRef(null);
+  const fixtureEditorInitialRef = useRef({ names: new Map(), order: [] });
+  const lookEditorInitialIdsRef = useRef([]);
+  const pendingHsvSeedsRef = useRef({});
   const cueListScrollContainerRef = useRef(null);
   const cueRowRefsRef = useRef(new Map());
   const cueListScrollFrameRef = useRef(null);
@@ -572,22 +604,24 @@ const Dashboard = () => {
     };
   }, [activeCueList?.shortcuts]);
 
+  const updateCueTransitionProgress = useCallback((progress) => {
+    cueTransitionProgressRef.current = progress;
+    setCueTransitionProgress(progress);
+  }, []);
+
   const stopCueTransitionAnimation = useCallback((resetProgress = false) => {
-    if (cueTransitionTimerRef.current) {
-      clearTimeout(cueTransitionTimerRef.current);
-      cueTransitionTimerRef.current = null;
-    }
     if (cueProgressFrameRef.current) {
       cancelAnimationFrame(cueProgressFrameRef.current);
       cueProgressFrameRef.current = null;
     }
+    cueTransitionKeyRef.current = null;
     cueTransitionStartRef.current = 0;
     cueTransitionDurationRef.current = 0;
     setCueTransitioning(false);
     if (resetProgress) {
-      setCueTransitionProgress(0);
+      updateCueTransitionProgress(0);
     }
-  }, []);
+  }, [updateCueTransitionProgress]);
 
   const clearCueTransitionTimer = useCallback(() => {
     stopCueTransitionAnimation(true);
@@ -597,44 +631,67 @@ const Dashboard = () => {
     stopCueTransitionAnimation(false);
   }, [stopCueTransitionAnimation]);
 
-  const startCueTransitionWindow = useCallback((fadeTimeSeconds, options = {}) => {
-    const startProgress = Number.isFinite(Number(options.startProgress))
-      ? Math.max(0, Math.min(1, Number(options.startProgress)))
-      : 0;
-    const durationOverrideMs = Number.isFinite(Number(options.durationMs))
-      ? Math.max(1, Number(options.durationMs))
-      : null;
-    if (!durationOverrideMs && (!Number.isFinite(Number(fadeTimeSeconds)) || Number(fadeTimeSeconds) <= 0)) {
+  // Shows the progress of a fade described by server-clock timestamps
+  // ({ startedAtMs, durationMs }). Progress is always derived from the clock, so
+  // calling this again for the same fade (local start, then the server echo) is a no-op
+  // and a corrected start time never makes the bar jump back to zero.
+  const startCueTransitionWindow = useCallback((transitionWindow) => {
+    const startedAtMs = Number(transitionWindow?.startedAtMs);
+    const durationMs = Number(transitionWindow?.durationMs);
+    if (!transitionWindow || !Number.isFinite(startedAtMs) || !Number.isFinite(durationMs) || durationMs <= 0) {
       clearCueTransitionTimer();
       return;
     }
-    clearCueTransitionTimer();
-    const durationMs = durationOverrideMs || Math.max(1, Number(fadeTimeSeconds) * 1000);
+
+    const transitionKey = `${startedAtMs}:${durationMs}`;
+    if (cueTransitionKeyRef.current === transitionKey && cueProgressFrameRef.current) {
+      return;
+    }
+
+    const initialProgress = Math.max(0, Math.min(1, (getNow() - startedAtMs) / durationMs));
+    if (initialProgress >= 1) {
+      clearCueTransitionTimer();
+      return;
+    }
+
+    if (cueProgressFrameRef.current) {
+      cancelAnimationFrame(cueProgressFrameRef.current);
+      cueProgressFrameRef.current = null;
+    }
+    cueTransitionKeyRef.current = transitionKey;
+    cueTransitionStartRef.current = startedAtMs;
     cueTransitionDurationRef.current = durationMs;
+    cueProgressLastPaintRef.current = 0;
     setCueTransitioning(true);
-    setCueTransitionProgress(startProgress);
+    updateCueTransitionProgress(initialProgress);
 
     const animateProgress = (timestamp) => {
-      if (!cueTransitionStartRef.current) {
-        cueTransitionStartRef.current = timestamp;
-      }
-      const elapsedMs = timestamp - cueTransitionStartRef.current;
-      const progress = Math.min(1, startProgress + (elapsedMs / cueTransitionDurationRef.current));
-      setCueTransitionProgress(progress);
+      const progress = Math.max(
+        0,
+        Math.min(1, (getNow() - cueTransitionStartRef.current) / Math.max(1, cueTransitionDurationRef.current))
+      );
+      cueTransitionProgressRef.current = progress;
 
       if (progress >= 1) {
         cueProgressFrameRef.current = null;
+        cueTransitionKeyRef.current = null;
         cueTransitionStartRef.current = 0;
         setCueTransitioning(false);
-        setCueTransitionProgress(0);
+        updateCueTransitionProgress(0);
         return;
+      }
+
+      // Re-render the dashboard at ~12fps rather than on every animation frame.
+      if (timestamp - cueProgressLastPaintRef.current >= 80) {
+        cueProgressLastPaintRef.current = timestamp;
+        setCueTransitionProgress(progress);
       }
 
       cueProgressFrameRef.current = requestAnimationFrame(animateProgress);
     };
 
     cueProgressFrameRef.current = requestAnimationFrame(animateProgress);
-  }, [clearCueTransitionTimer]);
+  }, [clearCueTransitionTimer, getNow, updateCueTransitionProgress]);
 
   const isCueTransitioning = cuePlayback.status === 'playing' && cueTransitioning;
   const cueGoButtonLabel = cuePlayback.status === 'paused' ? 'Resume' : 'GO';
@@ -739,9 +796,13 @@ const Dashboard = () => {
   }, [scrollCueWindowForGo]);
 
   useEffect(() => () => {
-    if (cueTransitionTimerRef.current) {
-      clearTimeout(cueTransitionTimerRef.current);
-      cueTransitionTimerRef.current = null;
+    if (recordLookTimerRef.current) {
+      clearTimeout(recordLookTimerRef.current);
+      recordLookTimerRef.current = null;
+    }
+    if (recordCueTimerRef.current) {
+      clearTimeout(recordCueTimerRef.current);
+      recordCueTimerRef.current = null;
     }
     if (cueProgressFrameRef.current) {
       cancelAnimationFrame(cueProgressFrameRef.current);
@@ -772,10 +833,17 @@ const Dashboard = () => {
       return activeCueList.cues[0]?.id || null;
     });
 
+    // Drafts only hold in-progress typing for the row being edited. Every other
+    // row is (re)seeded from config so another operator's edits are never hidden
+    // or overwritten by a stale draft.
+    const keepDraft = (prev, cueId) => (
+      cueId === editingCueId && Object.prototype.hasOwnProperty.call(prev, cueId)
+    );
+
     setCueNumberDrafts(prev => {
       const next = {};
       activeCueList.cues.forEach(cue => {
-        next[cue.id] = Object.prototype.hasOwnProperty.call(prev, cue.id)
+        next[cue.id] = keepDraft(prev, cue.id)
           ? prev[cue.id]
           : String(cue.number ?? '');
       });
@@ -785,7 +853,7 @@ const Dashboard = () => {
     setCueNameDrafts(prev => {
       const next = {};
       activeCueList.cues.forEach(cue => {
-        next[cue.id] = Object.prototype.hasOwnProperty.call(prev, cue.id)
+        next[cue.id] = keepDraft(prev, cue.id)
           ? prev[cue.id]
           : String(cue.name ?? '');
       });
@@ -795,23 +863,73 @@ const Dashboard = () => {
     setCueFadeDrafts(prev => {
       const next = {};
       activeCueList.cues.forEach(cue => {
-        next[cue.id] = Object.prototype.hasOwnProperty.call(prev, cue.id)
+        next[cue.id] = keepDraft(prev, cue.id)
           ? prev[cue.id]
           : String(Number.isFinite(Number(cue.fadeTime)) ? cue.fadeTime : 0);
       });
       return next;
     });
-  }, [activeCueList, activeCue?.id]);
+  }, [activeCueList, activeCue?.id, editingCueId]);
 
+  // Derive the fade progress display from the shared playback state, so every
+  // device (and a freshly reloaded page) shows a running fade and can pause it.
+  const playbackTransition = cuePlayback.transition;
+  const playbackTransitionStartedAtMs = playbackTransition?.startedAtMs;
+  const playbackTransitionDurationMs = playbackTransition?.durationMs;
+  const playbackTransitionPausedAtMs = playbackTransition?.pausedAtMs;
+  const playbackTransitionPausedProgress = playbackTransition?.pausedProgress;
+  const hasPlaybackTransition = Boolean(playbackTransition && typeof playbackTransition === 'object');
   useEffect(() => {
-    if (cuePlayback.status === 'paused') {
-      pauseCueTransitionAnimation();
+    const durationMs = Number(playbackTransitionDurationMs);
+    const hasTransition = hasPlaybackTransition && Number.isFinite(durationMs) && durationMs > 0;
+
+    if (cuePlayback.status === 'stopped' || !hasTransition) {
+      clearCueTransitionTimer();
       return;
     }
-    if (cuePlayback.status === 'stopped') {
-      clearCueTransitionTimer();
+
+    const hasStartedAt = playbackTransitionStartedAtMs !== null
+      && playbackTransitionStartedAtMs !== undefined
+      && Number.isFinite(Number(playbackTransitionStartedAtMs));
+
+    if (cuePlayback.status === 'paused') {
+      pauseCueTransitionAnimation();
+      let pausedProgress = cueTransitionProgressRef.current;
+      if (
+        playbackTransitionPausedProgress !== null
+        && playbackTransitionPausedProgress !== undefined
+        && Number.isFinite(Number(playbackTransitionPausedProgress))
+      ) {
+        pausedProgress = Number(playbackTransitionPausedProgress);
+      } else if (
+        hasStartedAt
+        && playbackTransitionPausedAtMs !== null
+        && playbackTransitionPausedAtMs !== undefined
+        && Number.isFinite(Number(playbackTransitionPausedAtMs))
+      ) {
+        pausedProgress = (Number(playbackTransitionPausedAtMs) - Number(playbackTransitionStartedAtMs)) / durationMs;
+      }
+      updateCueTransitionProgress(Math.max(0, Math.min(1, Number(pausedProgress) || 0)));
+      return;
     }
-  }, [cuePlayback.status, clearCueTransitionTimer, pauseCueTransitionAnimation]);
+
+    startCueTransitionWindow({
+      startedAtMs: hasStartedAt ? Number(playbackTransitionStartedAtMs) : getNow(),
+      durationMs
+    });
+  }, [
+    cuePlayback.status,
+    hasPlaybackTransition,
+    playbackTransitionStartedAtMs,
+    playbackTransitionDurationMs,
+    playbackTransitionPausedAtMs,
+    playbackTransitionPausedProgress,
+    clearCueTransitionTimer,
+    pauseCueTransitionAnimation,
+    startCueTransitionWindow,
+    updateCueTransitionProgress,
+    getNow
+  ]);
 
   const normalizeCueNumber = useCallback((rawValue) => {
     const value = String(rawValue ?? '').trim();
@@ -990,7 +1108,11 @@ const Dashboard = () => {
   }, []);
 
   // Compute HTP metadata
-  const { metadata: htpMetadata, channelsToRelease } = useHTPMetadata(state, config, channelOverrides, frozenChannels);
+  const { metadata: htpMetadata, channelsToRelease } = useHTPMetadata(state, config, channelOverrides, frozenChannels, getNow);
+
+  // Latest inputs, so handlers can recompute live values at press time.
+  const htpInputsRef = useRef({ state, config, channelOverrides, frozenChannels });
+  htpInputsRef.current = { state, config, channelOverrides, frozenChannels };
 
   // Store latest htpMetadata in a ref so it can be accessed in callbacks without causing re-creation
   const htpMetadataRef = useRef(htpMetadata);
@@ -1055,11 +1177,12 @@ const Dashboard = () => {
         progress = Number(transition.pausedProgress);
       }
     } else if (!Number.isFinite(Number(progress)) || Number(progress) <= 0) {
+      const nowMs = getNow();
       const startedAtMs = Number.isFinite(Number(transition.startedAtMs))
         ? Number(transition.startedAtMs)
-        : Date.now();
+        : nowMs;
       const durationMs = Math.max(1, Number(transition.durationMs));
-      progress = (Date.now() - startedAtMs) / durationMs;
+      progress = (nowMs - startedAtMs) / durationMs;
     }
     const clampedProgress = clampProgress(progress);
 
@@ -1074,7 +1197,8 @@ const Dashboard = () => {
     cuePlayback,
     cueTransitionProgress,
     activeCue?.targets,
-    state?.cueOverrides
+    state?.cueOverrides,
+    getNow
   ]);
 
   const getDisplayedChannelValue = useCallback((fixtureId, channelName) => {
@@ -1083,9 +1207,6 @@ const Dashboard = () => {
     const fallback = Number.isFinite(Number(metaValue)) ? Number(metaValue) : 0;
     return getCueTransitionChannelValue(fixtureId, channelName, fallback);
   }, [htpMetadata, getCueTransitionChannelValue]);
-
-  // Store RGB change handlers in a ref to prevent recreation on every render
-  const rgbHandlersRef = useRef(new Map());
 
   // Release frozen channels when look values match
   useEffect(() => {
@@ -1113,16 +1234,48 @@ const Dashboard = () => {
     }
   }, [channelsToRelease, sendDashboardUpdate]);
 
+  // Local override flags mirror the server-side override for a fixture. When the
+  // server override goes away (cleared on another device, cue GO, Clear...), drop
+  // the local flags too so the card shows look/cue values again.
+  const prevServerOverrideIdsRef = useRef(new Set());
+  useEffect(() => {
+    const activeIds = new Set();
+    Object.entries(state?.overriddenFixtures || {}).forEach(([fixtureId, override]) => {
+      if (override?.active) activeIds.add(fixtureId);
+    });
+    Object.entries(state?.cueOverrides || {}).forEach(([fixtureId, override]) => {
+      if (override?.active) activeIds.add(fixtureId);
+    });
+    const clearedIds = [...prevServerOverrideIdsRef.current].filter(fixtureId => !activeIds.has(fixtureId));
+    prevServerOverrideIdsRef.current = activeIds;
+    if (clearedIds.length === 0) return;
+
+    setChannelOverrides(prev => {
+      const staleKeys = Object.keys(prev).filter(
+        key => clearedIds.some(fixtureId => key.startsWith(`${fixtureId}.`))
+      );
+      if (staleKeys.length === 0) return prev;
+      const updated = { ...prev };
+      staleKeys.forEach(key => delete updated[key]);
+      return updated;
+    });
+  }, [state?.overriddenFixtures, state?.cueOverrides]);
+
   const fetchConfigData = useCallback(async () => {
+    // Sequence requests so an older response can never overwrite a newer one.
+    const requestSeq = ++configRequestSeqRef.current;
     try {
       // Fetch config to get layout and other data
-      const configRes = await fetch('/api/config');
+      const configRes = await apiFetch('/api/config');
+      if (!configRes.ok) {
+        throw new Error(`Server returned ${configRes.status}`);
+      }
       const data = await configRes.json();
+      if (requestSeq !== configRequestSeqRef.current) return false;
 
       // Ensure data has required structure
-      if (!data) {
-        console.error('[Dashboard] Config fetch returned null/undefined');
-        return;
+      if (!data || typeof data !== 'object') {
+        throw new Error('Server returned an empty configuration');
       }
       if (!data.fixtureProfiles) {
         console.error('[Dashboard] Config missing fixtureProfiles');
@@ -1133,6 +1286,8 @@ const Dashboard = () => {
         data.fixtures = [];
       }
 
+      hasLoadedConfigRef.current = true;
+      setConfigLoadError('');
       setConfig(data);
 
       // Find layout by urlSlug
@@ -1141,54 +1296,105 @@ const Dashboard = () => {
       if (!layout) {
         // Dashboard not found - redirect to menu
         console.error(`Dashboard with slug '${urlSlug}' not found`);
-        setAccessDenied(true);
         navigate('/dashboard', { replace: true });
-        return;
+        return false;
       }
 
       // Get user's role for this specific dashboard
-      const userDashboardRole = getDashboardRole ? getDashboardRole(layout.id) : role;
+      const resolveDashboardRole = getDashboardRoleRef.current;
+      const userDashboardRole = resolveDashboardRole ? resolveDashboardRole(layout.id) : roleRef.current;
       setDashboardRole(userDashboardRole);
 
       // Check access based on dashboard's access control settings
       const accessControl = layout.accessControl || { requireExplicitAccess: false };
 
       // If dashboard requires explicit access, check if user has dashboard-specific role
-      if (accessControl.requireExplicitAccess && getDashboardRole) {
-        const hasExplicitAccess = getDashboardRole(layout.id) != null;
+      if (accessControl.requireExplicitAccess && resolveDashboardRole) {
+        const hasExplicitAccess = resolveDashboardRole(layout.id) != null;
         if (!hasExplicitAccess) {
           console.warn(`Access denied: Dashboard '${layout.name}' requires explicit access`);
           alert(`You don't have access to this dashboard. Please request access from an administrator.`);
-          setAccessDenied(true);
           navigate('/dashboard', { replace: true });
-          return;
+          return false;
         }
       }
 
       setActiveLayout(layout);
+      return true;
     } catch (err) {
+      if (requestSeq !== configRequestSeqRef.current) return false;
       console.error('Failed to fetch config:', err);
-      setAccessDenied(true);
+      // If we already have a config keep showing it; otherwise tell the user.
+      if (!hasLoadedConfigRef.current) {
+        setConfigLoadError(err?.message || 'Could not reach the server');
+      }
+      return false;
     }
-  }, [urlSlug, navigate, getDashboardRole, role]);
+  }, [urlSlug, navigate]);
 
-  useEffect(() => {
-    if (urlSlug) {
-      fetchConfigData();
-    }
-  }, [urlSlug, fetchConfigData]);
-
+  // One fetch per trigger: on mount / dashboard change, and whenever the server
+  // reports a config change.
   useEffect(() => {
     if (urlSlug) {
       fetchConfigData();
     }
   }, [configVersion, urlSlug, fetchConfigData]);
 
+  useEffect(() => () => {
+    // Invalidate any in-flight request on unmount
+    configRequestSeqRef.current += 1;
+  }, []);
+
+  // Every save goes through here: fetch the latest config, apply ONLY the intended
+  // change to that fresh copy, then POST it. This keeps two operators from wiping
+  // out each other's edits with a stale whole-config snapshot.
+  // The mutator may throw to abort with a message, or return false to skip the save.
+  const activeLayoutIdForSave = activeLayout?.id;
+  const saveConfigMutation = useCallback(async (mutator) => {
+    const latestResponse = await apiFetch('/api/config');
+    if (!latestResponse.ok) {
+      throw new Error(`Could not load the latest configuration (server returned ${latestResponse.status}).`);
+    }
+    const nextConfig = await latestResponse.json();
+    if (!nextConfig || typeof nextConfig !== 'object') {
+      throw new Error('Could not load the latest configuration.');
+    }
+
+    if (mutator(nextConfig) === false) {
+      return { skipped: true, config: null };
+    }
+
+    const response = await apiFetch('/api/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(nextConfig)
+    });
+    let result = null;
+    try {
+      result = await response.json();
+    } catch (parseError) {
+      result = null;
+    }
+    if (!response.ok || !result?.success) {
+      throw new Error(result?.error || `Failed to save changes (server returned ${response.status}).`);
+    }
+
+    const updatedConfig = result.config || nextConfig;
+    // Anything still in flight was requested before this save; drop it.
+    configRequestSeqRef.current += 1;
+    hasLoadedConfigRef.current = true;
+    setConfig(updatedConfig);
+    const updatedLayout = updatedConfig.showLayouts?.find(layout => layout.id === activeLayoutIdForSave);
+    if (updatedLayout) {
+      setActiveLayout(updatedLayout);
+    }
+    return { skipped: false, config: updatedConfig };
+  }, [activeLayoutIdForSave]);
+
   // Update dashboard role when getDashboardRole changes (e.g., when role is updated via WebSocket)
   useEffect(() => {
     if (activeLayout && getDashboardRole) {
       const updatedRole = getDashboardRole(activeLayout.id);
-      console.log(`[Dashboard] Role updated for dashboard ${activeLayout.id}: ${updatedRole}`);
       setDashboardRole(updatedRole);
     }
   }, [getDashboardRole, activeLayout]);
@@ -1237,6 +1443,11 @@ const Dashboard = () => {
         name: fixture.name || ''
       }));
 
+    // Remember what the editor started with so saving only applies real changes.
+    fixtureEditorInitialRef.current = {
+      names: new Map(draft.map(item => [item.id, item.name])),
+      order: draft.map(item => item.id)
+    };
     setFixtureEditorSectionId(section.id);
     setFixtureEditorSectionName(section.name || 'Fixtures');
     setFixtureEditorDraft(draft);
@@ -1268,64 +1479,61 @@ const Dashboard = () => {
     setFixtureEditorError('');
 
     try {
-      const nextConfig = JSON.parse(JSON.stringify(config));
-      const layout = (nextConfig.showLayouts || []).find(l => l.id === activeLayout.id);
-      if (!layout) {
-        throw new Error('Could not find the active dashboard layout.');
-      }
+      const layoutId = activeLayout.id;
+      const initial = fixtureEditorInitialRef.current || { names: new Map(), order: [] };
+      const draftOrder = fixtureEditorDraft.map(item => item.id);
+      const orderChanged = draftOrder.length !== initial.order.length
+        || draftOrder.some((id, index) => id !== initial.order[index]);
 
-      const section = (layout.sections || []).find(s => s.id === fixtureEditorSectionId);
-      if (!section) {
-        throw new Error('Could not find the fixture section.');
-      }
-
-      const namesByFixtureId = new Map(
-        fixtureEditorDraft.map(item => [item.id, (item.name || '').trim()])
-      );
-
-      (nextConfig.fixtures || []).forEach(fixture => {
-        const nextName = namesByFixtureId.get(fixture.id);
-        if (typeof nextName === 'string' && nextName.length > 0) {
-          fixture.name = nextName;
+      // Only rename fixtures whose name was actually changed in this editor.
+      const renamedFixtures = new Map();
+      fixtureEditorDraft.forEach(item => {
+        const nextName = (item.name || '').trim();
+        const initialName = String(initial.names.get(item.id) ?? '').trim();
+        if (nextName.length > 0 && nextName !== initialName) {
+          renamedFixtures.set(item.id, nextName);
         }
       });
 
-      const orderByFixtureId = new Map(
-        fixtureEditorDraft.map((item, index) => [item.id, index])
-      );
+      await saveConfigMutation((nextConfig) => {
+        const layout = (nextConfig.showLayouts || []).find(l => l.id === layoutId);
+        if (!layout) {
+          throw new Error('Could not find the active dashboard layout.');
+        }
 
-      const reorderedItems = [...(section.items || [])].sort((a, b) => {
-        const aOrder = (a.type === 'fixture' && orderByFixtureId.has(a.id))
-          ? orderByFixtureId.get(a.id)
-          : Number.MAX_SAFE_INTEGER + (a.order ?? 0);
-        const bOrder = (b.type === 'fixture' && orderByFixtureId.has(b.id))
-          ? orderByFixtureId.get(b.id)
-          : Number.MAX_SAFE_INTEGER + (b.order ?? 0);
-        return aOrder - bOrder;
+        const section = (layout.sections || []).find(s => s.id === fixtureEditorSectionId);
+        if (!section) {
+          throw new Error('Could not find the fixture section.');
+        }
+
+        (nextConfig.fixtures || []).forEach(fixture => {
+          if (fixture && renamedFixtures.has(fixture.id)) {
+            fixture.name = renamedFixtures.get(fixture.id);
+          }
+        });
+
+        if (orderChanged) {
+          const orderByFixtureId = new Map(
+            fixtureEditorDraft.map((item, index) => [item.id, index])
+          );
+
+          const reorderedItems = [...(section.items || [])].sort((a, b) => {
+            const aOrder = (a.type === 'fixture' && orderByFixtureId.has(a.id))
+              ? orderByFixtureId.get(a.id)
+              : Number.MAX_SAFE_INTEGER + (a.order ?? 0);
+            const bOrder = (b.type === 'fixture' && orderByFixtureId.has(b.id))
+              ? orderByFixtureId.get(b.id)
+              : Number.MAX_SAFE_INTEGER + (b.order ?? 0);
+            return aOrder - bOrder;
+          });
+
+          reorderedItems.forEach((item, index) => {
+            item.order = index;
+          });
+          section.items = reorderedItems;
+        }
+        return true;
       });
-
-      reorderedItems.forEach((item, index) => {
-        item.order = index;
-      });
-      section.items = reorderedItems;
-
-      const response = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(nextConfig)
-      });
-
-      const result = await response.json();
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || 'Failed to save fixture edits.');
-      }
-
-      const updatedConfig = result.config || nextConfig;
-      setConfig(updatedConfig);
-      const updatedLayout = updatedConfig.showLayouts?.find(l => l.id === activeLayout.id);
-      if (updatedLayout) {
-        setActiveLayout(updatedLayout);
-      }
 
       setShowFixtureEditor(false);
       setFixtureEditorSectionId(null);
@@ -1336,7 +1544,7 @@ const Dashboard = () => {
     } finally {
       setFixtureEditorSaving(false);
     }
-  }, [config, activeLayout, fixtureEditorSectionId, fixtureEditorDraft]);
+  }, [config, activeLayout, fixtureEditorSectionId, fixtureEditorDraft, saveConfigMutation]);
 
   const closeLookSectionEditor = useCallback(() => {
     if (lookEditorSaving) return;
@@ -1479,6 +1687,9 @@ const Dashboard = () => {
         });
       });
 
+    // Remember which looks the editor started with so saving only deletes looks
+    // that were removed here (not looks another operator added in the meantime).
+    lookEditorInitialIdsRef.current = draft.map(item => item.id);
     setLookEditorSectionId(section.id);
     setLookEditorSectionName(section.name || 'Looks');
     setLookEditorDraft(draft);
@@ -1564,14 +1775,18 @@ const Dashboard = () => {
       if (!persistedLook) {
         throw new Error('Save this look first, then record it.');
       }
-      const response = await fetch(`/api/looks/${lookId}/capture`, { method: 'POST' });
+      const response = await apiFetch(`/api/looks/${lookId}/capture`, { method: 'POST' });
       const result = await response.json();
       if (!response.ok || !result.success) {
         throw new Error(result.error || 'Failed to capture look.');
       }
 
-      const refreshedResponse = await fetch('/api/config');
+      const refreshedResponse = await apiFetch('/api/config');
+      if (!refreshedResponse.ok) {
+        throw new Error(`Look was recorded, but reloading the configuration failed (server returned ${refreshedResponse.status}).`);
+      }
       const refreshedConfig = await refreshedResponse.json();
+      configRequestSeqRef.current += 1;
       setConfig(refreshedConfig);
       setLookEditorDraft(prev => prev.map(item => {
         if (item.id !== lookId) return item;
@@ -1595,122 +1810,107 @@ const Dashboard = () => {
     setLookEditorError('');
 
     try {
-      const nextConfig = JSON.parse(JSON.stringify(config));
-      const layout = (nextConfig.showLayouts || []).find(l => l.id === activeLayout.id);
-      if (!layout) {
-        throw new Error('Could not find the active dashboard layout.');
-      }
-
-      const section = (layout.sections || []).find(s => s.id === lookEditorSectionId);
-      if (!section) {
-        throw new Error('Could not find the looks section.');
-      }
-
+      const layoutId = activeLayout.id;
       const draftById = new Map(
         lookEditorDraft.map(item => [item.id, item])
       );
-      const removedDashboardLookIds = (nextConfig.looks || [])
-        .filter(look => look?.dashboardId === layout.id && !draftById.has(look.id))
-        .map(look => look.id);
-      const fixtureDefinitions = getLayoutFixtureDefinitions(layout, nextConfig);
-      const sanitizeTargets = (rawTargets = {}) => {
-        const normalized = {};
-        fixtureDefinitions.forEach(definition => {
-          const sourceFixtureTargets = rawTargets?.[definition.fixtureId] || {};
-          const fixtureTargets = {};
-          definition.channels.forEach(channel => {
-            const numericValue = Number(sourceFixtureTargets[channel.name]);
-            fixtureTargets[channel.name] = Number.isFinite(numericValue)
-              ? Math.max(0, Math.min(100, numericValue))
-              : 0;
-          });
-          normalized[definition.fixtureId] = fixtureTargets;
-        });
-        return normalized;
-      };
-
-      // Remove any looks owned by this dashboard that are no longer in draft.
-      nextConfig.looks = (nextConfig.looks || []).filter(look => {
-        if (look.dashboardId !== layout.id) return true;
-        return draftById.has(look.id);
-      });
-
-      // Upsert dashboard-owned looks from draft.
-      lookEditorDraft.forEach(draftLook => {
-        const existingLook = nextConfig.looks.find(look => look.id === draftLook.id);
-        const payload = {
-          id: draftLook.id,
-          name: (draftLook.name || '').trim() || 'New Look',
-          color: draftLook.color || 'blue',
-          showRecordButton: draftLook.showRecordButton === true,
-          excludeFromCues: draftLook.excludeFromCues === true,
-          targets: sanitizeTargets(draftLook.targets || {}),
-          tags: Array.isArray(draftLook.tags) ? [...draftLook.tags] : [],
-          dashboardId: layout.id
-        };
-
-        if (existingLook) {
-          Object.assign(existingLook, payload);
-        } else {
-          nextConfig.looks.push(payload);
-        }
-      });
-
-      const orderByLookId = new Map(
-        lookEditorDraft.map((item, index) => [item.id, index])
+      // Looks that were in the editor when it opened and have been removed since.
+      const removedLookIdSet = new Set(
+        (lookEditorInitialIdsRef.current || []).filter(lookId => !draftById.has(lookId))
       );
+      let removedDashboardLookIds = [];
 
-      const lookItems = [...(section.items || [])].filter(item => item.type === 'look');
-      const reorderedItems = [...lookItems].sort((a, b) => {
-        const aOrder = (a.type === 'look' && orderByLookId.has(a.id))
-          ? orderByLookId.get(a.id)
-          : Number.MAX_SAFE_INTEGER + (a.order ?? 0);
-        const bOrder = (b.type === 'look' && orderByLookId.has(b.id))
-          ? orderByLookId.get(b.id)
-          : Number.MAX_SAFE_INTEGER + (b.order ?? 0);
-        return aOrder - bOrder;
-      });
+      await saveConfigMutation((nextConfig) => {
+        const layout = (nextConfig.showLayouts || []).find(l => l.id === layoutId);
+        if (!layout) {
+          throw new Error('Could not find the active dashboard layout.');
+        }
 
-      reorderedItems.forEach((item, index) => {
-        item.order = index;
-      });
+        const section = (layout.sections || []).find(s => s.id === lookEditorSectionId);
+        if (!section) {
+          throw new Error('Could not find the looks section.');
+        }
 
-      const existingItemByLookId = new Map(reorderedItems.map(item => [item.id, item]));
-      const nextLookItems = lookEditorDraft.map((item, index) => {
-        const existingItem = existingItemByLookId.get(item.id);
-        return {
-          ...(existingItem || {}),
-          type: 'look',
-          id: item.id,
-          visible: existingItem?.visible !== false,
-          order: index,
-          lookUiMode: item.lookUiMode || existingItem?.lookUiMode || 'slider'
+        if (!Array.isArray(nextConfig.looks)) {
+          nextConfig.looks = [];
+        }
+
+        const isRemovedDashboardLook = (look) => (
+          look?.dashboardId === layout.id && removedLookIdSet.has(look.id)
+        );
+        removedDashboardLookIds = nextConfig.looks
+          .filter(isRemovedDashboardLook)
+          .map(look => look.id);
+
+        const fixtureDefinitions = getLayoutFixtureDefinitions(layout, nextConfig);
+        const sanitizeTargets = (rawTargets = {}) => {
+          const normalized = {};
+          fixtureDefinitions.forEach(definition => {
+            const sourceFixtureTargets = rawTargets?.[definition.fixtureId] || {};
+            const fixtureTargets = {};
+            definition.channels.forEach(channel => {
+              const numericValue = Number(sourceFixtureTargets[channel.name]);
+              fixtureTargets[channel.name] = Number.isFinite(numericValue)
+                ? Math.max(0, Math.min(100, numericValue))
+                : 0;
+            });
+            normalized[definition.fixtureId] = fixtureTargets;
+          });
+          return normalized;
         };
+
+        // Remove only the looks owned by this dashboard that were deleted in this editor.
+        nextConfig.looks = nextConfig.looks.filter(look => look && !isRemovedDashboardLook(look));
+
+        // Upsert dashboard-owned looks from draft.
+        lookEditorDraft.forEach(draftLook => {
+          const existingLook = nextConfig.looks.find(look => look.id === draftLook.id);
+          const payload = {
+            id: draftLook.id,
+            name: (draftLook.name || '').trim() || 'New Look',
+            color: draftLook.color || 'blue',
+            showRecordButton: draftLook.showRecordButton === true,
+            excludeFromCues: draftLook.excludeFromCues === true,
+            targets: sanitizeTargets(draftLook.targets || {}),
+            tags: Array.isArray(draftLook.tags) ? [...draftLook.tags] : [],
+            dashboardId: layout.id
+          };
+
+          if (existingLook) {
+            Object.assign(existingLook, payload);
+          } else {
+            nextConfig.looks.push(payload);
+          }
+        });
+
+        const sectionItems = section.items || [];
+        const existingItemByLookId = new Map(
+          sectionItems.filter(item => item.type === 'look').map(item => [item.id, item])
+        );
+        const nextLookItems = lookEditorDraft.map((item, index) => {
+          const existingItem = existingItemByLookId.get(item.id);
+          return {
+            ...(existingItem || {}),
+            type: 'look',
+            id: item.id,
+            visible: existingItem?.visible !== false,
+            order: index,
+            lookUiMode: item.lookUiMode || existingItem?.lookUiMode || 'slider'
+          };
+        });
+
+        // Keep look items this editor never saw (added on another device meanwhile).
+        const untouchedLookItems = sectionItems
+          .filter(item => item.type === 'look' && !draftById.has(item.id) && !removedLookIdSet.has(item.id))
+          .sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+        const nonLookItems = sectionItems.filter(item => item.type !== 'look');
+        section.items = [...nextLookItems, ...untouchedLookItems, ...nonLookItems];
+        section.items.forEach((item, index) => {
+          item.order = index;
+        });
+        return true;
       });
 
-      const nonLookItems = (section.items || []).filter(item => item.type !== 'look');
-      section.items = [...nextLookItems, ...nonLookItems];
-      section.items.forEach((item, index) => {
-        item.order = index;
-      });
-
-      const response = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(nextConfig)
-      });
-
-      const result = await response.json();
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || 'Failed to save look edits.');
-      }
-
-      const updatedConfig = result.config || nextConfig;
-      setConfig(updatedConfig);
-      const updatedLayout = updatedConfig.showLayouts?.find(l => l.id === activeLayout.id);
-      if (updatedLayout) {
-        setActiveLayout(updatedLayout);
-      }
       if (removedDashboardLookIds.length > 0) {
         const clearedRemovedLooks = {};
         removedDashboardLookIds.forEach(lookId => {
@@ -1728,7 +1928,7 @@ const Dashboard = () => {
     } finally {
       setLookEditorSaving(false);
     }
-  }, [config, activeLayout, lookEditorSectionId, lookEditorDraft, getLayoutFixtureDefinitions, sendDashboardUpdate]);
+  }, [config, activeLayout, lookEditorSectionId, lookEditorDraft, getLayoutFixtureDefinitions, sendDashboardUpdate, saveConfigMutation]);
 
   const handleLookChange = (lookId, value) => {
     const normalized = Math.max(0, Math.min(1, value / 100));
@@ -1798,59 +1998,9 @@ const Dashboard = () => {
     sendDashboardUpdate({ looks: updates });
   }, [radioLookIds, sendDashboardUpdate]);
 
-  const handleFixtureChange = useCallback((fixtureId, property, value) => {
-    sendDashboardUpdate({
-      fixtures: {
-        [fixtureId]: {
-          [property]: value
-        }
-      }
-    });
-    if (pendingClearRef.current.has(fixtureId)) {
-      pendingClearRef.current.delete(fixtureId);
-    }
-
-    const key = `${fixtureId}.${property}`;
-    const meta = htpMetadataRef.current[key];
-
-    // Mark as manually adjusted whenever user touches slider
-    setManuallyAdjusted(prev => ({ ...prev, [key]: true }));
-
-    // If channel was frozen, release it when user manually moves it
-    setFrozenChannels(prev => {
-      if (prev[key] !== undefined) {
-        const updated = { ...prev };
-        delete updated[key];
-        return updated;
-      }
-      return prev;
-    });
-
-    // Detect override: mark if any look is contributing to this channel
-    if (meta?.contributors?.length > 0) {
-      setChannelOverrides(prev => ({ ...prev, [key]: true }));
-    }
-  }, [sendDashboardUpdate]);
-
-  // Get or create a stable RGB change handler for a specific fixture
-  const getRGBChangeHandler = useCallback((fixtureId, redChannel, greenChannel, blueChannel) => {
-    const key = `${fixtureId}-${redChannel}-${greenChannel}-${blueChannel}`;
-
-    if (!rgbHandlersRef.current.has(key)) {
-      const handler = (r, g, b) => {
-        handleFixtureChange(fixtureId, redChannel, r);
-        handleFixtureChange(fixtureId, greenChannel, g);
-        handleFixtureChange(fixtureId, blueChannel, b);
-      };
-      rgbHandlersRef.current.set(key, handler);
-    }
-
-    return rgbHandlersRef.current.get(key);
-  }, [handleFixtureChange]);
-
-
-  const handleRecordLook = (lookId) => {
+  const handleRecordLook = async (lookId) => {
     setRecordingLook(lookId);
+    setDashboardError('');
     const targetFixtureDefinitions = getLayoutFixtureDefinitions(activeLayout, config);
 
     // Collect current displayed values from HTP metadata (what you see on sliders)
@@ -1866,53 +2016,68 @@ const Dashboard = () => {
         capturedTargets[definition.fixtureId][channel.name] = Math.round(displayValue * 100) / 100;
       });
     });
-    
+
     // Send captured values to server
-    fetch(`/api/looks/${lookId}/capture`, { 
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ targets: capturedTargets })
-    })
-      .then(res => res.json())
-      .then(() => {
-        // Refresh config to get updated targets
-        fetch('/api/config')
-          .then(res => res.json())
-          .then(data => setConfig(data));
-        // Clear all overrides when recording (both local and server-side)
-        setChannelOverrides({});
-        
-        // Clear all server-side overriddenFixtures
-        const overridesToClear = {};
-        Object.keys(state.overriddenFixtures || {}).forEach(fixtureId => {
-          overridesToClear[fixtureId] = null; // null clears the override
-        });
-        if (Object.keys(overridesToClear).length > 0) {
-          sendDashboardUpdate({ overriddenFixtures: overridesToClear });
-        }
-        
-        // Convert ALL current displayed values to frozen channels (grey outline)
-        // All channels stay at their values until a look matches them
-        const newFrozenChannels = {};
-        targetFixtureDefinitions.forEach(definition => {
-          definition.channels.forEach(channel => {
-            const key = `${definition.fixtureId}.${channel.name}`;
-            const meta = htpMetadata[key];
-            const displayValue = meta?.displayValue || 0;
-            if (displayValue > 0) {
-              newFrozenChannels[key] = displayValue;
-            }
-          });
-        });
-        setFrozenChannels(newFrozenChannels);
-        setManuallyAdjusted({});
-        // Clear recording state after fade (500ms)
-        setTimeout(() => setRecordingLook(null), 500);
-      })
-      .catch(err => {
-        console.error('Failed to record look:', err);
-        setRecordingLook(null);
+    try {
+      const response = await apiFetch(`/api/looks/${lookId}/capture`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ targets: capturedTargets })
       });
+      let result = null;
+      try {
+        result = await response.json();
+      } catch (parseError) {
+        result = null;
+      }
+      if (!response.ok || result?.success === false) {
+        throw new Error(result?.error || `server returned ${response.status}`);
+      }
+    } catch (err) {
+      // Nothing was recorded: leave overrides and channel values exactly as they are.
+      console.error('Failed to record look:', err);
+      setRecordingLook(null);
+      setDashboardError(`Look was not recorded: ${err?.message || 'could not reach the server'}`);
+      return;
+    }
+
+    // Refresh config to get updated targets (the capture itself already succeeded)
+    fetchConfigData();
+
+    // Clear all overrides when recording (both local and server-side)
+    setChannelOverrides({});
+
+    // Clear all server-side overriddenFixtures
+    const overridesToClear = {};
+    Object.keys(state.overriddenFixtures || {}).forEach(fixtureId => {
+      overridesToClear[fixtureId] = null; // null clears the override
+    });
+    if (Object.keys(overridesToClear).length > 0) {
+      sendDashboardUpdate({ overriddenFixtures: overridesToClear });
+    }
+
+    // Convert ALL current displayed values to frozen channels (grey outline)
+    // All channels stay at their values until a look matches them
+    const newFrozenChannels = {};
+    targetFixtureDefinitions.forEach(definition => {
+      definition.channels.forEach(channel => {
+        const key = `${definition.fixtureId}.${channel.name}`;
+        const meta = htpMetadata[key];
+        const displayValue = meta?.displayValue || 0;
+        if (displayValue > 0) {
+          newFrozenChannels[key] = displayValue;
+        }
+      });
+    });
+    setFrozenChannels(newFrozenChannels);
+    // Clear recording state after fade (500ms)
+    if (recordLookTimerRef.current) {
+      clearTimeout(recordLookTimerRef.current);
+    }
+    recordLookTimerRef.current = setTimeout(() => {
+      recordLookTimerRef.current = null;
+      setRecordingLook(null);
+    }, 500);
   };
 
   const handleClearAllLooks = (lookIds = null) => {
@@ -1940,9 +2105,8 @@ const Dashboard = () => {
       overriddenFixtures: Object.keys(overridesToClear).length > 0 ? overridesToClear : undefined
     });
 
-    // Clear local overrides, manual adjustments, and frozen channels
+    // Clear local overrides and frozen channels
     setChannelOverrides({});
-    setManuallyAdjusted({});
     setFrozenChannels({});
   };
 
@@ -1989,8 +2153,8 @@ const Dashboard = () => {
         // XY position (pan/tilt, normalized 0-1)
         const hasPanFine = control.components?.some(comp => comp.type === 'panFine');
         const hasTiltFine = control.components?.some(comp => comp.type === 'tiltFine');
-        const panNormalized = defaultVal.x || 0.5;
-        const tiltNormalized = defaultVal.y || 0.5;
+        const panNormalized = normalizedDefaultOr(defaultVal.x, 0.5);
+        const tiltNormalized = normalizedDefaultOr(defaultVal.y, 0.5);
         const panRaw = Math.round(Math.max(0, Math.min(1, panNormalized)) * 65535);
         const tiltRaw = Math.round(Math.max(0, Math.min(1, tiltNormalized)) * 65535);
 
@@ -2050,7 +2214,6 @@ const Dashboard = () => {
     };
 
     setChannelOverrides(deleteKeys);
-    setManuallyAdjusted(deleteKeys);
     setFrozenChannels(deleteKeys);
   }, [getFixtureChannelNames, getFixtureProfile]);
 
@@ -2183,7 +2346,6 @@ const Dashboard = () => {
       }
     });
     if (Object.keys(clearedFixtures).length === 0) return;
-    console.log('[Dashboard] Clear button clicked - applying defaults:', clearedFixtures);
     sendDashboardUpdate({
       fixtures: clearedFixtures,
       overriddenFixtures: overridesToClear,
@@ -2260,41 +2422,31 @@ const Dashboard = () => {
     });
   }, [activeLayout?.id, sendDashboardUpdate]);
 
+  const activeCueListId = activeCueList?.id || null;
   const persistCueListUpdate = useCallback(async (mutateCueList) => {
-    if (!activeCueList || !config) return { success: false };
+    if (!activeCueListId) return { success: false };
     try {
-      const nextConfig = JSON.parse(JSON.stringify(config));
-      const cueList = (nextConfig.cueLists || []).find(list => list.id === activeCueList.id);
-      if (!cueList) throw new Error('Cue list not found.');
-      const mutateResult = mutateCueList(cueList);
-      if (mutateResult === false) return { success: false, skipped: true };
-      if (Array.isArray(cueList.cues)) {
-        cueList.cues.sort(compareCueByNumber);
-      }
-
-      const response = await fetch('/api/config', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(nextConfig)
+      const result = await saveConfigMutation((nextConfig) => {
+        const cueList = (nextConfig.cueLists || []).find(list => list.id === activeCueListId);
+        if (!cueList) throw new Error('Cue list not found. It may have been deleted on another device.');
+        const mutateResult = mutateCueList(cueList);
+        if (mutateResult === false) return false;
+        if (Array.isArray(cueList.cues)) {
+          cueList.cues.sort(compareCueByNumber);
+        }
+        return true;
       });
-      const result = await response.json();
-      if (!response.ok || !result.success) {
-        throw new Error(result.error || 'Failed to update cue list.');
+      if (result.skipped) {
+        setCueUiError('That cue no longer exists. It may have been deleted on another device.');
+        return { success: false, skipped: true };
       }
-
-      const updatedConfig = result.config || nextConfig;
-      setConfig(updatedConfig);
-      const updatedLayout = updatedConfig.showLayouts?.find(layout => layout.id === activeLayout?.id);
-      if (updatedLayout) {
-        setActiveLayout(updatedLayout);
-      }
-      return { success: true, config: updatedConfig };
+      return { success: true, config: result.config };
     } catch (error) {
       console.error('Failed to update cue list:', error);
       setCueUiError(error.message || 'Failed to update cue list.');
       return { success: false, error };
     }
-  }, [activeCueList, config, activeLayout?.id]);
+  }, [activeCueListId, saveConfigMutation]);
 
   const goCueHome = useCallback(() => {
     if (!activeLayout || !config) return;
@@ -2353,6 +2505,21 @@ const Dashboard = () => {
     const transitionDurationMs = Math.round(transitionSeconds * 1000);
     const transitionFromTargets = {};
     const transitionToTargets = JSON.parse(JSON.stringify(cue.targets || {}));
+    // Server-clock timestamp for this GO; also used to fade from the live level.
+    const startedAtMs = getNow();
+    // The memoised metadata only refreshes when state changes, so during a running
+    // fade it can be stale. Recompute the levels as they are right now.
+    let liveMetadata = htpMetadataRef.current;
+    if (transitionDurationMs > 0) {
+      const inputs = htpInputsRef.current;
+      liveMetadata = computeHTPMetadata(
+        inputs.state,
+        inputs.config,
+        inputs.channelOverrides,
+        inputs.frozenChannels,
+        startedAtMs
+      ).metadata;
+    }
 
     const clearedLookOverrides = buildLookOverrideClearPayload();
     const clearedCueOverrides = buildCueOverrideClearPayload();
@@ -2371,7 +2538,7 @@ const Dashboard = () => {
             transitionFromTargets[fixtureId] = {};
           }
           const channelKey = `${fixtureId}.${channelName}`;
-          const currentDisplayValue = Number(htpMetadataRef.current?.[channelKey]?.displayValue);
+          const currentDisplayValue = Number(liveMetadata?.[channelKey]?.displayValue);
           transitionFromTargets[fixtureId][channelName] = Number.isFinite(currentDisplayValue)
             ? Math.max(0, Math.min(100, currentDisplayValue))
             : 0;
@@ -2400,7 +2567,7 @@ const Dashboard = () => {
           cueIndex,
           status: 'playing',
           transition: transitionDurationMs > 0 ? {
-            startedAtMs: Date.now(),
+            startedAtMs,
             durationMs: transitionDurationMs,
             fromTargets: transitionFromTargets,
             toTargets: transitionToTargets,
@@ -2416,6 +2583,9 @@ const Dashboard = () => {
     });
 
     clearTrackingForFixtures(fixtureIds);
+    return transitionDurationMs > 0
+      ? { startedAtMs, durationMs: transitionDurationMs }
+      : null;
   }, [
     activeLayout,
     activeCueList,
@@ -2425,7 +2595,8 @@ const Dashboard = () => {
     buildCueOverrideClearPayload,
     sendDashboardUpdate,
     htpMetadataRef,
-    clearTrackingForFixtures
+    clearTrackingForFixtures,
+    getNow
   ]);
 
   const handleCueGo = useCallback((options = {}) => {
@@ -2439,11 +2610,14 @@ const Dashboard = () => {
       && Number(cuePlayback.transition.durationMs) > 0
     ) {
       const durationMs = Math.max(1, Number(cuePlayback.transition.durationMs));
-      const pausedProgressRaw = Number(cuePlayback.transition.pausedProgress);
+      const rawPausedProgress = cuePlayback.transition.pausedProgress;
+      const pausedProgressRaw = (rawPausedProgress === null || rawPausedProgress === undefined)
+        ? NaN
+        : Number(rawPausedProgress);
       const pausedProgress = Number.isFinite(pausedProgressRaw)
         ? Math.max(0, Math.min(1, pausedProgressRaw))
-        : Math.max(0, Math.min(1, cueTransitionProgress || 0));
-      const resumedStartedAtMs = Date.now() - (pausedProgress * durationMs);
+        : Math.max(0, Math.min(1, cueTransitionProgressRef.current || 0));
+      const resumedStartedAtMs = getNow() - (pausedProgress * durationMs);
 
       setCuePlaybackState({
         cueListId: activeCueList.id,
@@ -2458,10 +2632,7 @@ const Dashboard = () => {
         }
       });
 
-      startCueTransitionWindow(durationMs / 1000, {
-        durationMs,
-        startProgress: pausedProgress
-      });
+      startCueTransitionWindow({ startedAtMs: resumedStartedAtMs, durationMs });
       const resumedCueId = activeCue?.id || activeCueList.cues[activeCueIndex]?.id || null;
       const resumedNextCueId = selectedCueId
         || activeCueList.cues[(activeCueIndex + 1) % activeCueList.cues.length]?.id
@@ -2487,8 +2658,7 @@ const Dashboard = () => {
 
     const activatedCue = activeCueList.cues[cueIndex];
     const transitionSeconds = fastGo ? 0 : Number(activatedCue?.fadeTime ?? 0);
-    activateCueAtIndex(cueIndex, { transitionSeconds });
-    startCueTransitionWindow(transitionSeconds);
+    startCueTransitionWindow(activateCueAtIndex(cueIndex, { transitionSeconds }));
     const nextCueId = activeCueList.cues[(cueIndex + 1) % cueCount]?.id || activatedCue?.id || null;
     setSelectedCueId(nextCueId);
     requestCueWindowScroll(activatedCue?.id || null, nextCueId);
@@ -2501,20 +2671,20 @@ const Dashboard = () => {
     selectedCueId,
     cuePlayback?.status,
     cuePlayback?.transition,
-    cueTransitionProgress,
     activateCueAtIndex,
     startCueTransitionWindow,
     setCuePlaybackState,
-    requestCueWindowScroll
+    requestCueWindowScroll,
+    getNow
   ]);
 
   const handleCuePauseOrBack = useCallback(() => {
     if (!activeCueList || !Array.isArray(activeCueList.cues) || activeCueList.cues.length === 0) return;
 
     if (isCueTransitioning) {
-      const nowMs = Date.now();
+      const nowMs = getNow();
       const existingTransition = cuePlayback?.transition;
-      let pausedProgress = Math.max(0, Math.min(1, cueTransitionProgress));
+      let pausedProgress = Math.max(0, Math.min(1, cueTransitionProgressRef.current || 0));
       if (existingTransition && Number.isFinite(Number(existingTransition.durationMs)) && Number(existingTransition.durationMs) > 0) {
         const startedAtMs = Number.isFinite(Number(existingTransition.startedAtMs))
           ? Number(existingTransition.startedAtMs)
@@ -2545,8 +2715,7 @@ const Dashboard = () => {
       const backIndex = currentIndex - 1;
       setSelectedCueId(activeCueList.cues[backIndex]?.id || null);
       const transitionSeconds = 0;
-      activateCueAtIndex(backIndex, { transitionSeconds });
-      startCueTransitionWindow(transitionSeconds);
+      startCueTransitionWindow(activateCueAtIndex(backIndex, { transitionSeconds }));
       return;
     }
 
@@ -2557,13 +2726,13 @@ const Dashboard = () => {
     activeCue?.id,
     activeCueIndex,
     cuePlayback?.transition,
-    cueTransitionProgress,
     setCuePlaybackState,
     selectedCueIndex,
     activateCueAtIndex,
     goCueHome,
     startCueTransitionWindow,
-    pauseCueTransitionAnimation
+    pauseCueTransitionAnimation,
+    getNow
   ]);
 
   const getNextCueNumber = useCallback(() => {
@@ -2703,8 +2872,7 @@ const Dashboard = () => {
     setCueUiError('');
     setSelectedCueId(activeCueList.cues[cueIndex]?.id || null);
     const transitionSeconds = Number(activeCueList.cues[cueIndex]?.fadeTime ?? 0);
-    activateCueAtIndex(cueIndex, { transitionSeconds });
-    startCueTransitionWindow(transitionSeconds);
+    startCueTransitionWindow(activateCueAtIndex(cueIndex, { transitionSeconds }));
     setGoToCueInput('');
     setShowGoToCueModal(false);
   }, [activeCueList, goToCueInput, normalizeCueNumber, activateCueAtIndex, startCueTransitionWindow]);
@@ -2746,7 +2914,13 @@ const Dashboard = () => {
       setCueUiError(error.message || 'Failed to record cue.');
       return { success: false, capturedTargets: null, config: null };
     } finally {
-      setTimeout(() => setRecordingCueId(null), 400);
+      if (recordCueTimerRef.current) {
+        clearTimeout(recordCueTimerRef.current);
+      }
+      recordCueTimerRef.current = setTimeout(() => {
+        recordCueTimerRef.current = null;
+        setRecordingCueId(null);
+      }, 400);
     }
   }, [activeCueList, captureCurrentCueTargets, persistCueListUpdate]);
 
@@ -2847,6 +3021,10 @@ const Dashboard = () => {
 
       const result = await persistCueListUpdate((cueList) => {
         if (!Array.isArray(cueList.cues)) cueList.cues = [];
+        // Re-check against the latest list (another operator may have added this number).
+        if (!isCueNumberUnique(cueList, null, normalizedCueNumber)) {
+          throw new Error(`Cue ${normalizedCueNumber} already exists in this cue list.`);
+        }
         cueList.cues.push({
           id: cueId,
           number: normalizedCueNumber,
@@ -2930,6 +3108,10 @@ const Dashboard = () => {
     const result = await persistCueListUpdate((cueList) => {
       const cueInConfig = (cueList.cues || []).find(item => item.id === cueId);
       if (!cueInConfig) return false;
+      // Re-check against the latest list (another operator may have taken this number).
+      if (!isCueNumberUnique(cueList, cueId, normalizedValue)) {
+        throw new Error(`Cue ${normalizedValue} already exists in this cue list.`);
+      }
       cueInConfig.number = normalizedValue;
       cueInConfig.name = cueName;
       cueInConfig.fadeTime = clampedFade;
@@ -2991,14 +3173,28 @@ const Dashboard = () => {
     }
   }, [activeCueList, activeCue?.id, selectedCueId, persistCueListUpdate, goCueHome]);
 
+  // The listener reads the latest handlers/flags from a ref, so it is attached once
+  // instead of being removed and re-added whenever a handler changes.
+  const cueHotkeyStateRef = useRef({});
+  cueHotkeyStateRef.current = {
+    handleCueGo,
+    handleCuePauseOrBack,
+    shortcuts: cueShortcutSettings,
+    modalOpen: showGoToCueModal || showAddCueModal || showFixtureEditor || showLookEditor
+  };
+  const cueHotkeysEnabled = canControlCues
+    && Boolean(activeCueList && Array.isArray(activeCueList.cues) && activeCueList.cues.length > 0);
+
   useEffect(() => {
-    if (!canControlCues || !activeCueList || !Array.isArray(activeCueList.cues) || activeCueList.cues.length === 0) {
+    if (!cueHotkeysEnabled) {
       return undefined;
     }
 
     const handleCueHotkeys = (event) => {
       const isSpace = event.code === 'Space' || event.key === ' ';
       if (!isSpace) return;
+      // Holding the key down must not fire GO over and over.
+      if (event.repeat) return;
 
       const target = event.target;
       const tagName = target?.tagName?.toLowerCase();
@@ -3009,105 +3205,68 @@ const Dashboard = () => {
         || tagName === 'select'
         || Boolean(target?.closest?.('input, textarea, select, [contenteditable="true"]'));
       if (isTextInputContext) return;
-      if (showGoToCueModal || showAddCueModal || showFixtureEditor || showLookEditor) return;
 
-      if (event.altKey && cueShortcutSettings.enableOptionSpacebarBackPause) {
+      const { handleCueGo: goHandler, handleCuePauseOrBack: backHandler, shortcuts, modalOpen } = cueHotkeyStateRef.current;
+      if (modalOpen) return;
+
+      if (event.altKey && shortcuts.enableOptionSpacebarBackPause) {
         event.preventDefault();
-        handleCuePauseOrBack();
+        backHandler();
         return;
       }
 
-      if (event.shiftKey && cueShortcutSettings.enableShiftSpacebarFastGo) {
+      if (event.shiftKey && shortcuts.enableShiftSpacebarFastGo) {
         event.preventDefault();
-        handleCueGo({ fastGo: true });
+        goHandler({ fastGo: true });
         return;
       }
 
-      if (cueShortcutSettings.enableSpacebarGo) {
+      if (shortcuts.enableSpacebarGo) {
         event.preventDefault();
-        handleCueGo();
+        goHandler();
       }
     };
 
     window.addEventListener('keydown', handleCueHotkeys);
     return () => window.removeEventListener('keydown', handleCueHotkeys);
-  }, [
-    canControlCues,
-    activeCueList,
-    cueShortcutSettings.enableSpacebarGo,
-    cueShortcutSettings.enableShiftSpacebarFastGo,
-    cueShortcutSettings.enableOptionSpacebarBackPause,
-    handleCueGo,
-    handleCuePauseOrBack,
-    showGoToCueModal,
-    showAddCueModal,
-    showFixtureEditor,
-    showLookEditor
-  ]);
+  }, [cueHotkeysEnabled]);
 
-  // Get color for slider based on channel name
-  const getSliderColor = (channelName) => {
-    const name = channelName.toLowerCase();
-    if (name === 'red') return 'red';
-    if (name === 'green') return 'green';
-    if (name === 'blue') return 'blue';
-    if (name === 'white') return 'white';
-    if (name === 'intensity') return 'intensity';
-    return null;
-  };
-
-  // Calculate fixture glow color based on HTP-computed channel values
-  const getFixtureGlow = (fixtureId, profile) => {
-    if (!profile) return 'none';
-
-    // Check if profile has RGB or intensity from Control Blocks
-    let hasRgb = false;
-    let hasIntensity = false;
-
-    if (profile.controls && Array.isArray(profile.controls)) {
-      profile.controls.forEach(control => {
-        if (control.components && Array.isArray(control.components)) {
-          control.components.forEach(comp => {
-            if (comp.type === 'red' || comp.type === 'green' || comp.type === 'blue') hasRgb = true;
-            if (comp.type === 'intensity') hasIntensity = true;
-          });
-        }
-      });
-    } else if (profile.channels) {
-      hasRgb = profile.channels.some(ch => ch.name === 'red');
-      hasIntensity = profile.channels.some(ch => ch.name === 'intensity');
-    }
-
-    if (hasRgb) {
-      // RGB mode: Get RGB values directly
-      const redMeta = htpMetadata[`${fixtureId}.red`] || { displayValue: 0 };
-      const greenMeta = htpMetadata[`${fixtureId}.green`] || { displayValue: 0 };
-      const blueMeta = htpMetadata[`${fixtureId}.blue`] || { displayValue: 0 };
-
-      const r = Math.round((redMeta.displayValue || 0) * 2.55);
-      const g = Math.round((greenMeta.displayValue || 0) * 2.55);
-      const b = Math.round((blueMeta.displayValue || 0) * 2.55);
-
-      if (r === 0 && g === 0 && b === 0) return 'none';
-      return `0 0 20px rgba(${r}, ${g}, ${b}, 0.6), 0 0 40px rgba(${r}, ${g}, ${b}, 0.3)`;
-    } else if (hasIntensity) {
-      // Get HTP-computed value for intensity channel
-      const intensityMeta = htpMetadata[`${fixtureId}.intensity`] || { displayValue: 0 };
-      const intensity = intensityMeta.displayValue || 0;
-
-      if (intensity === 0) return 'none';
-      const alpha = intensity / 100 * 0.5;
-      return `0 0 20px rgba(255, 255, 255, ${alpha}), 0 0 40px rgba(255, 255, 255, ${alpha * 0.5})`;
-    }
-    return 'none';
-  };
+  // Seed the shared HSV cache for fixtures that have none yet. The values are
+  // collected while rendering the cards and written here, after render.
+  useEffect(() => {
+    const seeds = pendingHsvSeedsRef.current;
+    const fixtureIds = Object.keys(seeds);
+    if (fixtureIds.length === 0) return;
+    pendingHsvSeedsRef.current = {};
+    fixtureIds.forEach(fixtureId => {
+      if (!hsvCache?.[fixtureId]) {
+        setFixtureHsv(fixtureId, seeds[fixtureId]);
+      }
+    });
+  });
 
   if (!config || !activeLayout) {
     return (
       <div className="app dashboard-modern">
         <div className="header dashboard-modern-header">
-          <h1>Loading...</h1>
+          <h1>{configLoadError ? 'Could not load dashboard' : 'Loading...'}</h1>
         </div>
+        {configLoadError && (
+          <div className="card" role="alert" style={{ background: '#321a1a', border: '1px solid #8a3a3a' }}>
+            <p style={{ margin: '0 0 12px 0', fontSize: '15px', color: '#ffbfbf' }}>
+              Failed to load the configuration from the server: {configLoadError}
+            </p>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                setConfigLoadError('');
+                fetchConfigData();
+              }}
+            >
+              Retry
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -3221,6 +3380,31 @@ const Dashboard = () => {
       {!connected && (
         <div className="card" style={{ background: '#6c4a00', marginBottom: '16px' }}>
           <p style={{ margin: 0, fontSize: '16px' }}>⚠ Disconnected - Reconnecting...</p>
+        </div>
+      )}
+
+      {dashboardError && (
+        <div
+          className="card"
+          role="alert"
+          style={{
+            background: '#321a1a',
+            border: '1px solid #8a3a3a',
+            marginBottom: '16px',
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            gap: '16px'
+          }}
+        >
+          <p style={{ margin: 0, fontSize: '14px', color: '#ffbfbf' }}>{dashboardError}</p>
+          <button
+            className="btn btn-small"
+            onClick={() => setDashboardError('')}
+            style={{ padding: '6px 12px', fontSize: '12px', marginBottom: 0, flexShrink: 0 }}
+          >
+            Dismiss
+          </button>
         </div>
       )}
 
@@ -3462,6 +3646,8 @@ const Dashboard = () => {
                           const cueFadeValue = Object.prototype.hasOwnProperty.call(cueFadeDrafts, cue.id)
                             ? cueFadeDrafts[cue.id]
                             : String(Number.isFinite(Number(cue.fadeTime)) ? cue.fadeTime : 0);
+                          // Rows that are not being edited always show the saved value.
+                          const cueSavedFadeValue = String(Number.isFinite(Number(cue.fadeTime)) ? cue.fadeTime : 0);
                           const showTransitionFill = isActiveCue
                             && cueTransitionProgress > 0
                             && (isCueTransitioning || isPausedCue);
@@ -3496,6 +3682,7 @@ const Dashboard = () => {
                                     left: 0,
                                     bottom: 0,
                                     width: `${Math.max(0, Math.min(1, cueTransitionProgress)) * 100}%`,
+                                    transition: isCueTransitioning ? 'width 0.1s linear' : 'none',
                                     background: 'linear-gradient(90deg, rgba(123,183,255,0.16), rgba(123,183,255,0.35))',
                                     animation: isCueTransitioning ? 'cueTransitionFillPulse 1s ease-in-out infinite' : 'none',
                                     pointerEvents: 'none'
@@ -3676,7 +3863,7 @@ const Dashboard = () => {
                                     minWidth: 0
                                   }}>
                                     <span style={{ fontSize: '12px', color: '#9fb5cf' }}>Time</span>
-                                    <span style={{ fontSize: '13px', color: '#e7f0ff' }}>{cueFadeValue}</span>
+                                    <span style={{ fontSize: '13px', color: '#e7f0ff' }}>{cueSavedFadeValue}</span>
                                     <span style={{ fontSize: '12px', color: '#9fb5cf' }}>s</span>
                                   </div>
                                 )}
@@ -3732,6 +3919,8 @@ const Dashboard = () => {
                                         className="btn btn-small"
                                         onClick={(e) => {
                                           e.stopPropagation();
+                                          const cueLabel = `${cue.number || cueIndex + 1}${cue.name ? ` - ${cue.name}` : ''}`;
+                                          if (!window.confirm(`Delete cue ${cueLabel}? This cannot be undone.`)) return;
                                           deleteCue(cue.id);
                                         }}
                                         disabled={!canEditCue}
@@ -3746,6 +3935,24 @@ const Dashboard = () => {
                                         }}
                                       >
                                         Del
+                                      </button>
+                                      <button
+                                        className="btn btn-small"
+                                        onClick={(e) => {
+                                          e.stopPropagation();
+                                          // Discard the in-progress edits; drafts are reseeded from config.
+                                          setEditingCueId(null);
+                                          setCueUiError('');
+                                        }}
+                                        style={{
+                                          padding: '6px 8px',
+                                          fontSize: '11px',
+                                          background: '#2f2f2f',
+                                          border: '1px solid #555',
+                                          cursor: 'pointer'
+                                        }}
+                                      >
+                                        Cancel
                                       </button>
                                     </>
                                   ) : (
@@ -4067,7 +4274,8 @@ const Dashboard = () => {
                       // Avoid render-loop writes: only seed cache when missing.
                       // When looks are active we still use live HTP HSV (rgbHsv) for display/override behavior.
                       if (!cachedHsv) {
-                        setFixtureHsv(fixture.id, { ...displayHsv, v: brightnessValue });
+                        // Written to the shared cache after render (see the seeding effect).
+                        pendingHsvSeedsRef.current[fixture.id] = { ...displayHsv, v: brightnessValue };
                       }
                     }
                   }
@@ -4258,6 +4466,19 @@ const Dashboard = () => {
                     key={item.id}
                     className={`fixture-list-item dashboard-modern-fixture-card ${brightnessValue > 0 ? 'is-active' : ''}`}
                     onClick={handleFixtureCardClick}
+                    role="button"
+                    tabIndex={0}
+                    aria-label={`Open controls for ${fixture.name || fixture.id}`}
+                    onKeyDown={(e) => {
+                      // Only when the card itself has focus (not its sliders/buttons).
+                      if (e.target !== e.currentTarget) return;
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        // Keep Space on a focused card from also firing the cue GO hotkey.
+                        e.stopPropagation();
+                        navigate(`/fixture/${fixture.id}`, { state: { dashboardId: activeLayout?.id } });
+                      }
+                    }}
                     style={{
                       display: 'flex',
                       flexDirection: 'column',
@@ -4424,6 +4645,7 @@ const Dashboard = () => {
                         {intensityChannelName && (
                           <Slider
                             label=""
+                            ariaLabel={`${fixture.name || fixture.id} intensity`}
                             value={intensityDisplayValue}
                             min={0}
                             max={100}
@@ -4443,17 +4665,21 @@ const Dashboard = () => {
                                 lastToggleOnBrightnessRef.current[fixture.id] = value;
                               }
 
+                              // Same composite key as everywhere else: `${fixtureId}.${channelName}`
+                              const intensityKey = `${fixture.id}.${intensityChannelName}`;
                               setFrozenChannels(prev => {
-                                if (prev[intensityChannelName] !== undefined) {
+                                if (prev[intensityKey] !== undefined) {
                                   const updated = { ...prev };
-                                  delete updated[intensityChannelName];
+                                  delete updated[intensityKey];
                                   return updated;
                                 }
                                 return prev;
                               });
 
                               if (hasActiveLooks || hasActiveCue) {
-                                setChannelOverrides(prev => ({ ...prev, [intensityChannelName]: true }));
+                                setChannelOverrides(prev => (
+                                  prev[intensityKey] ? prev : { ...prev, [intensityKey]: true }
+                                ));
                               }
 
                               const rgbControlCount = (profile.controls || []).filter(c => c.controlType === 'RGB' || c.controlType === 'RGBW').length;
@@ -4547,21 +4773,23 @@ const Dashboard = () => {
                                 pendingClearRef.current.delete(fixture.id);
                               }
 
+                              // Same composite key as everywhere else: `${fixtureId}.${channelName}`
+                              const rgbKeys = [redComp.name, greenComp.name, blueComp.name]
+                                .map(channelName => `${fixture.id}.${channelName}`);
                               setFrozenChannels(prev => {
+                                if (!rgbKeys.some(key => prev[key] !== undefined)) return prev;
                                 const updated = { ...prev };
-                                delete updated[redComp.name];
-                                delete updated[greenComp.name];
-                                delete updated[blueComp.name];
+                                rgbKeys.forEach(key => delete updated[key]);
                                 return updated;
                               });
 
                               if (hasActiveLooks || hasActiveCue) {
-                                setChannelOverrides(prev => ({
-                                  ...prev,
-                                  [redComp.name]: true,
-                                  [greenComp.name]: true,
-                                  [blueComp.name]: true
-                                }));
+                                setChannelOverrides(prev => {
+                                  if (rgbKeys.every(key => prev[key])) return prev;
+                                  const updated = { ...prev };
+                                  rgbKeys.forEach(key => { updated[key] = true; });
+                                  return updated;
+                                });
                               }
 
                               const rgbChannelUpdates = {
@@ -4635,7 +4863,10 @@ const Dashboard = () => {
                   {showCueCardTransitionFill && (
                     <span
                       className={`dashboard-cue-state-progress ${isCueTransitioning ? 'is-transitioning' : 'is-paused'}`}
-                      style={{ width: `${cueTransitionFillWidthPercent}%` }}
+                      style={{
+                        width: `${cueTransitionFillWidthPercent}%`,
+                        transition: isCueTransitioning ? 'width 0.1s linear' : 'none'
+                      }}
                     />
                   )}
                   <div className="dashboard-cue-state-card-inner">
@@ -4669,7 +4900,10 @@ const Dashboard = () => {
                   {showCueCardTransitionFill && (
                     <span
                       className={`dashboard-cue-state-progress ${isCueTransitioning ? 'is-transitioning' : 'is-paused'}`}
-                      style={{ width: `${cueTransitionFillWidthPercent}%` }}
+                      style={{
+                        width: `${cueTransitionFillWidthPercent}%`,
+                        transition: isCueTransitioning ? 'width 0.1s linear' : 'none'
+                      }}
                     />
                   )}
                   <div className="dashboard-cue-state-card-inner">
@@ -5110,7 +5344,11 @@ const Dashboard = () => {
                       </button>
                       <button
                         className="dashboard-editor-icon-btn danger"
-                        onClick={() => removeLookFromEditor(lookItem.id)}
+                        onClick={() => {
+                          const lookLabel = (lookItem.name || '').trim() || 'this look';
+                          if (!window.confirm(`Delete "${lookLabel}"? It is removed for good when you press Save.`)) return;
+                          removeLookFromEditor(lookItem.id);
+                        }}
                         disabled={lookEditorSaving}
                         title="Delete look"
                       >

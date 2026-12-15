@@ -7,7 +7,64 @@ const {
   serializeProjectFile
 } = require('./projectFile');
 
+const { publicClientId, shortIdFromSecret } = require('./clientIds');
+
 const CONFIG_FILE = process.env.DMX_CONFIG_PATH || path.join(__dirname, 'config.json');
+const CONFIG_BACKUP_FILE = `${CONFIG_FILE}.bak`;
+const CLIENT_ID_SCHEME = 2;
+const VALID_ROLES = ['viewer', 'controller', 'moderator', 'editor'];
+
+const isPlainObject = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+
+// Returns a human-readable reason the config cannot be used, or null if it can.
+// This runs before anything is saved, so a bad request can never reach the disk.
+const validateConfig = (config) => {
+  if (!isPlainObject(config)) return 'Config must be an object';
+
+  for (const key of ['fixtures', 'fixtureProfiles', 'looks']) {
+    if (!Array.isArray(config[key])) return `Config is missing the "${key}" list`;
+  }
+  if (!isPlainObject(config.network)) return 'Config is missing network settings';
+  if (!['sacn', 'artnet'].includes(config.network.protocol)) {
+    return 'Network protocol must be "sacn" or "artnet"';
+  }
+  if (!isPlainObject(config.network.sacn) || !isPlainObject(config.network.artnet)) {
+    return 'Config is missing sACN or Art-Net settings';
+  }
+  for (const key of ['showLayouts', 'cueLists', 'clients']) {
+    if (config[key] !== undefined && !Array.isArray(config[key])) return `"${key}" must be a list`;
+  }
+
+  for (const profile of config.fixtureProfiles) {
+    if (!isPlainObject(profile) || !profile.id) return 'Every fixture profile needs an id';
+    if (profile.controls !== undefined && !Array.isArray(profile.controls)) {
+      return `Profile "${profile.name || profile.id}" has invalid controls`;
+    }
+    for (const control of profile.controls || []) {
+      if (!isPlainObject(control) || !Array.isArray(control.components)) {
+        return `Profile "${profile.name || profile.id}" has a control without components`;
+      }
+      for (const component of control.components) {
+        if (!isPlainObject(component) || !component.name || !Number.isInteger(component.offset) || component.offset < 0) {
+          return `Profile "${profile.name || profile.id}" has an invalid channel`;
+        }
+      }
+    }
+  }
+  for (const fixture of config.fixtures) {
+    if (!isPlainObject(fixture) || !fixture.id) return 'Every fixture needs an id';
+  }
+  for (const look of config.looks) {
+    if (!isPlainObject(look) || !look.id) return 'Every look needs an id';
+    if (look.targets !== undefined && look.targets !== null && !isPlainObject(look.targets)) {
+      return `Look "${look.name || look.id}" has invalid targets`;
+    }
+  }
+  for (const layout of config.showLayouts || []) {
+    if (!isPlainObject(layout) || !layout.id) return 'Every dashboard needs an id';
+  }
+  return null;
+};
 
 const ensureConfigDir = () => {
   const dir = path.dirname(CONFIG_FILE);
@@ -18,23 +75,103 @@ const ensureConfigDir = () => {
 
 class Config {
   constructor() {
+    this.lastError = null;
     this.config = this.load();
   }
 
-  load() {
+  // Read one config file. Returns null if it does not exist or cannot be used.
+  readConfigFile(filePath) {
+    if (!fs.existsSync(filePath)) return null;
     try {
-      if (fs.existsSync(CONFIG_FILE)) {
-        const data = fs.readFileSync(CONFIG_FILE, 'utf8');
-        return this.normalizeConfig(JSON.parse(data));
-      }
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      const candidate = this.fillMissingStructure(parsed);
+      const problem = validateConfig(candidate);
+      if (problem) throw new Error(problem);
+      return this.normalizeConfig(candidate);
     } catch (error) {
-      console.error('Error loading config:', error);
+      console.error(`Error loading config from ${filePath}:`, error.message);
+      // Keep the unreadable file so the show can be recovered by hand,
+      // instead of letting the next save overwrite it.
+      try {
+        const rescuePath = `${filePath}.corrupt-${Date.now()}`;
+        fs.copyFileSync(filePath, rescuePath);
+        console.error(`Unreadable config kept at ${rescuePath}`);
+      } catch (copyError) {
+        console.error('Could not keep a copy of the unreadable config:', copyError.message);
+      }
+      return null;
     }
+  }
+
+  load() {
+    const primary = this.readConfigFile(CONFIG_FILE);
+    if (primary) return primary;
+
+    const backup = this.readConfigFile(CONFIG_BACKUP_FILE);
+    if (backup) {
+      console.warn(`Loaded the previous good config from ${CONFIG_BACKUP_FILE}`);
+      return backup;
+    }
+
     return this.normalizeConfig(createBlankConfig());
   }
 
+  // Older or hand-edited files may lack whole sections. Fill those from the
+  // blank template so the rest of the server can rely on them existing.
+  fillMissingStructure(config) {
+    if (!isPlainObject(config)) return config;
+    const blank = createBlankConfig();
+    ['fixtureProfiles', 'fixtures', 'looks', 'clients'].forEach((key) => {
+      if (config[key] === undefined || config[key] === null) config[key] = blank[key] || [];
+    });
+    ['server', 'webServer'].forEach((key) => {
+      config[key] = { ...blank[key], ...(isPlainObject(config[key]) ? config[key] : {}) };
+    });
+    if (config.network === undefined || config.network === null) {
+      config.network = blank.network;
+    } else if (isPlainObject(config.network)) {
+      config.network = {
+        ...blank.network,
+        ...config.network,
+        sacn: { ...blank.network.sacn, ...(isPlainObject(config.network.sacn) ? config.network.sacn : {}) },
+        artnet: { ...blank.network.artnet, ...(isPlainObject(config.network.artnet) ? config.network.artnet : {}) }
+      };
+    }
+    return config;
+  }
+
+  // Client entries used to be keyed by the device's secret id. Replace those
+  // with one-way public ids so the config and broadcasts never contain secrets.
+  ensureClientIds(config) {
+    if (!Array.isArray(config.clients)) config.clients = [];
+    if (config.clientIdScheme !== CLIENT_ID_SCHEME) {
+      config.clients.forEach((client) => {
+        if (!client || !client.id) return;
+        if (!client.shortId) client.shortId = shortIdFromSecret(client.id);
+        client.id = publicClientId(client.id);
+      });
+      config.clientIdScheme = CLIENT_ID_SCHEME;
+    }
+    config.clients = config.clients.filter(client => client && client.id);
+    config.clients.forEach((client) => {
+      if (!client.shortId) client.shortId = String(client.id).substring(0, 6).toUpperCase();
+      if (!VALID_ROLES.includes(client.role)) client.role = 'viewer';
+      if (!isPlainObject(client.dashboardAccess)) client.dashboardAccess = {};
+    });
+    return config;
+  }
+
+  ensureLookTargets(config) {
+    (config.looks || []).forEach((look) => {
+      if (!isPlainObject(look.targets)) look.targets = {};
+    });
+    return config;
+  }
+
   normalizeConfig(config) {
-    let nextConfig = config;
+    let nextConfig = this.fillMissingStructure(config);
+    nextConfig = this.ensureClientIds(nextConfig);
+    nextConfig = this.ensureLookTargets(nextConfig);
     nextConfig = this.ensureShowLayouts(nextConfig);
     nextConfig = this.ensureLayoutAccessControl(nextConfig);
     nextConfig = this.ensureDashboardScopedLooks(nextConfig);
@@ -572,13 +709,39 @@ class Config {
     return config;
   }
 
+  // Write to a temporary file and rename it into place, so a crash or power cut
+  // mid-write can never leave a half-written config. The previous version is
+  // kept as config.json.bak.
   save() {
+    const tempFile = `${CONFIG_FILE}.tmp-${process.pid}`;
     try {
       ensureConfigDir();
-      fs.writeFileSync(CONFIG_FILE, JSON.stringify(this.config, null, 2));
+      const serialized = JSON.stringify(this.config, null, 2);
+      const fd = fs.openSync(tempFile, 'w');
+      try {
+        fs.writeSync(fd, serialized);
+        fs.fsyncSync(fd);
+      } finally {
+        fs.closeSync(fd);
+      }
+      if (fs.existsSync(CONFIG_FILE)) {
+        try {
+          fs.copyFileSync(CONFIG_FILE, CONFIG_BACKUP_FILE);
+        } catch (backupError) {
+          console.warn('Could not refresh config backup:', backupError.message);
+        }
+      }
+      fs.renameSync(tempFile, CONFIG_FILE);
+      this.lastError = null;
       return true;
     } catch (error) {
       console.error('Error saving config:', error);
+      this.lastError = `Could not write the config file: ${error.message}`;
+      try {
+        if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile);
+      } catch (cleanupError) {
+        // Nothing more to do.
+      }
       return false;
     }
   }
@@ -587,13 +750,44 @@ class Config {
     return this.config;
   }
 
+  // Check a config without applying it. Returns an error message or null.
+  validate(candidate) {
+    if (!isPlainObject(candidate)) return 'Config must be an object';
+    try {
+      return validateConfig(candidate);
+    } catch (error) {
+      return error.message;
+    }
+  }
+
+  // Replace the config. Nothing is changed in memory or on disk unless the new
+  // config is valid; on failure `lastError` says why.
   update(newConfig) {
-    this.config = this.normalizeConfig(newConfig);
+    const problem = this.validate(newConfig);
+    if (problem) {
+      this.lastError = problem;
+      console.error('Rejected invalid config:', problem);
+      return false;
+    }
+    let normalized;
+    try {
+      normalized = this.normalizeConfig(newConfig);
+    } catch (error) {
+      this.lastError = `Config could not be processed: ${error.message}`;
+      console.error('Rejected invalid config:', error);
+      return false;
+    }
+    this.config = normalized;
     return this.save();
   }
 
+  // Back to a blank project. Known devices and their roles are kept, so the
+  // people connected do not silently lose access.
   reset() {
-    this.config = this.normalizeConfig(createBlankConfig());
+    const blank = createBlankConfig();
+    blank.clients = this.config.clients || [];
+    blank.clientIdScheme = this.config.clientIdScheme;
+    this.config = this.normalizeConfig(blank);
     return this.save();
   }
 
@@ -604,11 +798,15 @@ class Config {
   importConfig(configJson) {
     try {
       const importedProject = parseProjectFileContent(configJson);
+      if (!isPlainObject(importedProject)) {
+        this.lastError = 'That file is not a DMX Dashboard project';
+        return false;
+      }
       const mergedConfig = mergeProjectIntoConfig(this.config, importedProject);
-      this.config = this.normalizeConfig(mergedConfig);
-      return this.save();
+      return this.update(mergedConfig);
     } catch (error) {
       console.error('Error importing config:', error);
+      this.lastError = `Could not read the project: ${error.message}`;
       return false;
     }
   }

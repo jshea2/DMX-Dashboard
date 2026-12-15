@@ -18,7 +18,7 @@ This is a professional lighting control setup that isolates DMX traffic from gen
 │  │  DMX Dashboard Server  │   │
 │  │                      │   │
 │  │  Web Server:         │───┼───► NIC 2: WiFi/LAN
-│  │   Port 3001          │   │     (e.g., 10.25.231.56)
+│  │   Port 3000          │   │     (e.g., 10.25.231.56)
 │  │                      │   │     For phones/tablets
 │  │  DMX Output:         │   │
 │  │   Art-Net/sACN       │───┼───► NIC 1: Ethernet
@@ -63,7 +63,7 @@ This is a professional lighting control setup that isolates DMX traffic from gen
 
 **Settings Page → Web Server Network Section**
 
-- **Server Port**: Which port the web application listens on (default: 3001)
+- **Server Port**: Which port the web application listens on (default: 3000)
 
 - **Server Bind Address**: Which network interface accepts web connections
   - `0.0.0.0` - All interfaces (phones can connect from any network)
@@ -84,7 +84,7 @@ This is a professional lighting control setup that isolates DMX traffic from gen
 ```javascript
 {
   "server": {
-    "port": 3001,
+    "port": 3000,
     "bindAddress": "10.25.231.56"  // WiFi interface
   },
   "network": {
@@ -116,7 +116,7 @@ This is a professional lighting control setup that isolates DMX traffic from gen
 ```javascript
 {
   "server": {
-    "port": 3001,
+    "port": 3000,
     "bindAddress": "0.0.0.0"  // All interfaces
   },
   "network": {
@@ -201,10 +201,10 @@ en0: flags=8863<UP,BROADCAST,SMART,RUNNING,SIMPLEX,MULTICAST> mtu 1500
 
 Start the application and check the console output:
 ```
-Server running on port 3001
+Server running on port 3000
 Bind address: 0.0.0.0
-Network access: http://10.25.231.56:3001
-Network access: http://192.168.0.101:3001
+Network access: http://10.25.231.56:3000
+Network access: http://192.168.0.101:3000
 ```
 
 If you bound to a specific interface, you should only see that one.
@@ -224,7 +224,7 @@ Use a network monitoring tool like Wireshark:
 
 From a phone/tablet:
 - Connect to the WiFi network
-- Navigate to `http://[server-ip]:3001`
+- Navigate to `http://[server-ip]:3000`
 - Move sliders and verify connection works
 
 ## Troubleshooting
@@ -236,11 +236,11 @@ From a phone/tablet:
 **Solution:**
 ```bash
 # Windows
-netstat -ano | findstr :3001
+netstat -ano | findstr :3000
 taskkill /PID [number] /F
 
 # Mac/Linux
-lsof -ti :3001 | xargs kill -9
+lsof -ti :3000 | xargs kill -9
 ```
 
 Or change the port in settings.
@@ -259,7 +259,7 @@ Or change the port in settings.
 **Checklist:**
 - [ ] Phone and PC are on same WiFi network
 - [ ] Server `bindAddress` is `0.0.0.0` or the WiFi interface IP
-- [ ] Firewall allows the server port (3001)
+- [ ] Firewall allows the server port (3000)
 - [ ] Using the correct IP address (not localhost)
 
 ### Traffic on Wrong Interface

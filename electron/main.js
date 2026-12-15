@@ -14,6 +14,7 @@ const {
 } = require('../server/projectFile');
 
 const DEFAULT_PORT = 3000;
+const MAX_SERVER_LOG_BYTES = 5 * 1024 * 1024;
 const isDev = !app.isPackaged;
 const RELEASES_URL = 'https://github.com/jshea2/DMX-Dashboard/releases';
 
@@ -24,6 +25,15 @@ let updaterLogPath = null;
 let mainWindow = null;
 let serverPort = DEFAULT_PORT;
 let currentProjectPath = null;
+let isQuitting = false;
+let serverRestartTimes = [];
+
+// Only one copy of the app may run: a second copy would fail to start its own
+// server and quietly attach to the first one's.
+const hasSingleInstanceLock = app.requestSingleInstanceLock();
+if (!hasSingleInstanceLock) {
+  app.quit();
+}
 
 const logUpdater = (message) => {
   try {
@@ -84,7 +94,14 @@ const pushConfigToServer = async (nextConfig) => {
   });
 
   if (!response.ok) {
-    throw new Error(`Failed to update config (${response.status})`);
+    let reason = `status ${response.status}`;
+    try {
+      const body = await response.json();
+      if (body?.error) reason = body.error;
+    } catch (err) {
+      // Keep the status code as the reason.
+    }
+    throw new Error(`The project could not be loaded: ${reason}`);
   }
 
   return response.json();
@@ -139,6 +156,11 @@ const getConfigPath = () => {
 };
 
 const readServerPort = () => {
+  // The server gives these the same precedence over the config file.
+  const envPort = Number(process.env.DMX_SERVER_PORT || process.env.PORT);
+  if (Number.isInteger(envPort) && envPort > 0) {
+    return envPort;
+  }
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
     const cfg = JSON.parse(raw);
@@ -258,7 +280,15 @@ const handleOpenProject = async () => {
   if (!confirmed) return;
 
   const fileContents = fs.readFileSync(filePaths[0], 'utf8');
-  const importedProject = parseProjectFileContent(fileContents);
+  let importedProject;
+  try {
+    importedProject = parseProjectFileContent(fileContents);
+  } catch (err) {
+    throw new Error('That file is not a DMX Dashboard project (it is not valid JSON).');
+  }
+  if (!importedProject || typeof importedProject !== 'object' || Array.isArray(importedProject)) {
+    throw new Error('That file is not a DMX Dashboard project.');
+  }
   const currentConfig = await fetchCurrentConfig();
   const nextConfig = mergeProjectIntoConfig(currentConfig, importedProject);
   await pushConfigToServer(nextConfig);
@@ -418,7 +448,12 @@ const startServer = () => {
     return readServerPort();
   }
 
+  if (serverProcess) {
+    return readServerPort();
+  }
+
   serverLogPath = path.join(app.getPath('userData'), 'server.log');
+  rotateServerLog(serverLogPath);
   serverLogStream = fs.createWriteStream(serverLogPath, { flags: 'a' });
 
   serverProcess = fork(serverEntry, [], {
@@ -439,13 +474,66 @@ const startServer = () => {
     serverProcess.stderr.pipe(serverLogStream);
   }
 
+  const thisProcess = serverProcess;
   serverProcess.on('exit', (code, signal) => {
     if (serverLogStream && !serverLogStream.writableEnded) {
       serverLogStream.write(`\n[server] exited code=${code} signal=${signal}\n`);
     }
+    if (serverProcess === thisProcess) {
+      serverProcess = null;
+    }
+    if (!isQuitting) {
+      handleServerCrash(code, signal);
+    }
   });
 
   return readServerPort();
+};
+
+// Start a fresh log when the old one gets large, keeping one previous file.
+const rotateServerLog = (logPath) => {
+  try {
+    if (fs.existsSync(logPath) && fs.statSync(logPath).size > MAX_SERVER_LOG_BYTES) {
+      fs.renameSync(logPath, `${logPath}.1`);
+    }
+  } catch (err) {
+    // Logging must never stop the app from starting.
+  }
+};
+
+// The lighting server runs as a separate process. If it dies, bring it back
+// rather than leaving a window that silently no longer controls anything.
+const handleServerCrash = (code, signal) => {
+  const now = Date.now();
+  serverRestartTimes = serverRestartTimes.filter((time) => now - time < 60000);
+
+  if (serverRestartTimes.length >= 3) {
+    dialog.showErrorBox(
+      'DMX Dashboard stopped working',
+      `The lighting server keeps stopping (code ${code}, signal ${signal}).\n\nServer log: ${serverLogPath}\n\nQuit and reopen the app. If it happens again, send the log file.`
+    );
+    return;
+  }
+
+  serverRestartTimes.push(now);
+  if (serverLogStream) {
+    serverLogStream.end();
+    serverLogStream = null;
+  }
+  setTimeout(async () => {
+    if (isQuitting) return;
+    serverPort = startServer();
+    try {
+      await waitForServer(serverPort);
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.loadURL(`http://127.0.0.1:${serverPort}`);
+      }
+    } catch (err) {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        showLoadError(mainWindow, 'The lighting server stopped and could not be restarted.');
+      }
+    }
+  }, 500);
 };
 
 const showLoadError = (win, message) => {
@@ -462,6 +550,27 @@ const showLoadError = (win, message) => {
     </html>
   `;
   win.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(html)}`);
+};
+
+const openExternalWebLink = (url) => {
+  try {
+    const { protocol } = new URL(url);
+    if (protocol === 'http:' || protocol === 'https:') {
+      shell.openExternal(url);
+    }
+  } catch (err) {
+    // Not a URL; ignore it.
+  }
+};
+
+const isAppUrl = (url, startUrl) => {
+  try {
+    const target = new URL(url);
+    if (target.protocol === 'data:') return true; // The built-in error page
+    return target.origin === new URL(startUrl).origin;
+  } catch (err) {
+    return false;
+  }
 };
 
 const createWindow = async () => {
@@ -499,13 +608,24 @@ const createWindow = async () => {
     showLoadError(win, `Server did not respond on ${startUrl}.`);
   }
 
-  win.webContents.on('did-fail-load', (_event, _code, desc) => {
+  win.webContents.on('did-fail-load', (_event, code, desc, _url, isMainFrame) => {
+    // -3 is "aborted", which happens whenever one page load replaces another.
+    if (!isMainFrame || code === -3) return;
     showLoadError(win, `Failed to load ${startUrl}. ${desc}`);
   });
 
+  // Links open in the user's browser, and only ordinary web links: project
+  // content must not be able to launch other apps or local files.
   win.webContents.setWindowOpenHandler(({ url }) => {
-    shell.openExternal(url);
+    openExternalWebLink(url);
     return { action: 'deny' };
+  });
+
+  // The window itself only ever shows the app.
+  win.webContents.on('will-navigate', (event, url) => {
+    if (isAppUrl(url, startUrl)) return;
+    event.preventDefault();
+    openExternalWebLink(url);
   });
 
   win.on('closed', () => {
@@ -591,7 +711,15 @@ const checkForUpdatesOnLaunch = async () => {
   }
 };
 
+app.on('second-instance', () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.focus();
+  }
+});
+
 app.whenReady().then(async () => {
+  if (!hasSingleInstanceLock) return;
   loadProjectMeta();
   buildApplicationMenu();
   await createWindow();
@@ -600,7 +728,7 @@ app.whenReady().then(async () => {
 });
 
 app.on('activate', () => {
-  if (BrowserWindow.getAllWindows().length === 0) {
+  if (hasSingleInstanceLock && app.isReady() && BrowserWindow.getAllWindows().length === 0) {
     createWindow();
   }
 });
@@ -610,6 +738,7 @@ app.on('window-all-closed', () => {
 });
 
 app.on('before-quit', () => {
+  isQuitting = true;
   if (serverProcess) {
     serverProcess.kill();
     serverProcess = null;

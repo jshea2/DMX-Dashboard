@@ -3,7 +3,7 @@
         "server"
     ],
     "ignore": [
-        "server/config.json"
+        "server/config.json*"
     ],
-    "ext": "js,json"
+    "ext": "js"
 }

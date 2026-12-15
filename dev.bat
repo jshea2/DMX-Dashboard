@@ -19,8 +19,8 @@ if not exist "client\node_modules" (
 
 echo.
 echo Starting development servers...
-echo - React dev server: http://localhost:3000
-echo - API server: http://localhost:3001
+echo - React dev server: http://localhost:3001
+echo - API server: http://localhost:2996
 echo.
 echo Press Ctrl+C to stop both servers
 echo.

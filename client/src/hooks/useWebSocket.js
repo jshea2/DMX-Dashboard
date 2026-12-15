@@ -1,20 +1,12 @@
-import { useEffect, useRef, useState, useCallback } from 'react';
+import { useEffect, useRef, useState, useCallback, useMemo } from 'react';
 import { getClientId } from '../utils/clientIdentity';
 
 const useWebSocket = () => {
   const [state, setState] = useState({
     blackout: false,
-    looks: {
-      look1: 0,
-      look2: 0,
-      look3: 0
-    },
-    fixtures: {
-      panel1: { hue: 0, brightness: 0 },
-      panel2: { hue: 0, brightness: 0 },
-      par1: { intensity: 0 },
-      par2: { intensity: 0 }
-    },
+    looks: {},
+    fixtures: {},
+    overriddenFixtures: {},
     fixtureHsv: {},
     cuePlayback: {},
     cueOverrides: {}
@@ -30,18 +22,62 @@ const useWebSocket = () => {
   const [hsvCache, setHsvCache] = useState({});
   const [configVersion, setConfigVersion] = useState(0);
 
+  const [notice, setNotice] = useState(null); // { message, id } shown as a toast by the app shell
+
   const ws = useRef(null);
   const reconnectTimeout = useRef(null);
+  const reconnectAttempts = useRef(0);
+  const unmounted = useRef(false);
   const authenticated = useRef(false);
+  const lastNoticeAt = useRef(0);
+  // Difference between the server's clock and this device's. Cue fades are
+  // timed by the server, so timestamps must be on the server's clock.
+  const clockOffsetMs = useRef(null);
+
+  const serverNow = useCallback(() => Date.now() + (clockOffsetMs.current || 0), []);
+
+  const noteServerTime = (serverTime) => {
+    if (!Number.isFinite(serverTime)) return;
+    // Each sample is low by the message's travel time, so the largest one seen
+    // on this connection is the closest to the truth.
+    const sample = serverTime - Date.now();
+    if (clockOffsetMs.current === null || sample > clockOffsetMs.current) {
+      clockOffsetMs.current = sample;
+    }
+  };
+
+  // One short notice at a time, however many rejected messages come back.
+  const showNotice = useCallback((message) => {
+    const now = Date.now();
+    if (now - lastNoticeAt.current < 3000) return;
+    lastNoticeAt.current = now;
+    setNotice({ message, id: now });
+  }, []);
+
+  const clearNotice = useCallback(() => setNotice(null), []);
 
   const connect = useCallback(() => {
-    // Close existing connection if it exists
+    if (unmounted.current) return;
+
+    // Exactly one pending retry and one live socket at any time. The old
+    // socket's handlers are detached first so closing it cannot schedule
+    // another reconnect behind our back.
+    if (reconnectTimeout.current) {
+      clearTimeout(reconnectTimeout.current);
+      reconnectTimeout.current = null;
+    }
     if (ws.current) {
+      const old = ws.current;
+      old.onopen = null;
+      old.onmessage = null;
+      old.onclose = null;
+      old.onerror = null;
       try {
-        ws.current.close();
+        old.close();
       } catch (e) {
-        console.warn('Error closing existing WebSocket:', e);
+        // Already closed.
       }
+      ws.current = null;
     }
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -51,113 +87,137 @@ const useWebSocket = () => {
       ? `${protocol}//${window.location.hostname}:2996`
       : `${protocol}//${window.location.host}`;
 
-    ws.current = new WebSocket(wsUrl);
-
-    ws.current.onopen = () => {
-      console.log('WebSocket connected');
-      setConnected(true);
-      authenticated.current = false;
-
-      // Send authentication
-      const clientId = getClientId();
-      if (ws.current && ws.current.readyState === WebSocket.OPEN) {
-        ws.current.send(JSON.stringify({
-          type: 'auth',
-          clientId: clientId
-        }));
-      }
+    const scheduleReconnect = () => {
+      if (unmounted.current || reconnectTimeout.current) return;
+      // Back off from 1s to 10s so a restarting server is not hammered.
+      const delay = Math.min(10000, 1000 * Math.pow(1.6, reconnectAttempts.current));
+      reconnectAttempts.current += 1;
+      reconnectTimeout.current = setTimeout(() => {
+        reconnectTimeout.current = null;
+        connect();
+      }, delay);
     };
 
-    ws.current.onmessage = (event) => {
+    let socket;
+    try {
+      socket = new WebSocket(wsUrl);
+    } catch (error) {
+      console.error('WebSocket could not be created:', error);
+      scheduleReconnect();
+      return;
+    }
+    ws.current = socket;
+
+    socket.onopen = () => {
+      if (ws.current !== socket) return;
+      reconnectAttempts.current = 0;
+      clockOffsetMs.current = null;
+      authenticated.current = false;
+      setConnected(true);
+      socket.send(JSON.stringify({ type: 'auth', clientId: getClientId() }));
+    };
+
+    socket.onmessage = (event) => {
+      if (ws.current !== socket) return;
       try {
         const message = JSON.parse(event.data);
 
         if (message.type === 'state') {
+          noteServerTime(message.serverTime);
           setState(message.data);
           if (message.data?.fixtureHsv) {
-            setHsvCache(prev => ({
-              ...prev,
-              ...message.data.fixtureHsv
-            }));
+            setHsvCache(prev => {
+              // Keep the same object when nothing changed, so consumers do not re-render.
+              const incoming = message.data.fixtureHsv;
+              const changed = Object.keys(incoming).some((id) => {
+                const a = prev[id];
+                const b = incoming[id];
+                return !a || !b || a.h !== b.h || a.s !== b.s || a.v !== b.v;
+              });
+              return changed ? { ...prev, ...incoming } : prev;
+            });
           }
         } else if (message.type === 'authResult') {
+          // Sent after connecting and again whenever this device's roles change.
+          noteServerTime(message.serverTime);
           authenticated.current = true;
           setRole(message.role);
           setShortId(message.shortId);
           setDashboardAccess(message.dashboardAccess || {});
           setIsEditorAnywhere(message.isEditorAnywhere || false);
-          console.log(`Authenticated as ${message.role} (${message.shortId})`);
         } else if (message.type === 'dashboardRoleUpdate') {
-          console.log(`[WebSocket] Dashboard role update: ${message.role} for dashboard ${message.dashboardId}`);
           setDashboardAccess(prev => ({
             ...prev,
             [message.dashboardId]: message.role
           }));
         } else if (message.type === 'roleUpdate') {
-          console.log(`[WebSocket] Role update received: ${message.role}`);
+          // The page updates in place; reloading here used to throw away unsaved work.
           setRole(message.role);
-          // Force a page reload to ensure all UI elements update with new permissions
-          console.log('[WebSocket] Reloading page to apply new permissions');
-          setTimeout(() => window.location.reload(), 500);
         } else if (message.type === 'activeClients') {
           setActiveClients(message.clients || []);
           setShowConnectedUsers(message.showConnectedUsers !== false);
         } else if (message.type === 'configUpdated') {
           setConfigVersion(message.version || Date.now());
-        } else if (message.type === 'permissionDenied') {
-          console.warn('Permission denied:', message.message);
-          alert(message.message);
-        } else if (message.type === 'accessDenied') {
-          console.warn('Access denied:', message.message);
-          alert(message.message);
+        } else if (
+          message.type === 'permissionDenied' ||
+          message.type === 'accessDenied' ||
+          message.type === 'dashboardAccessDenied'
+        ) {
+          showNotice(message.message || 'You do not have permission to do that.');
         }
       } catch (error) {
         console.error('WebSocket message error:', error);
       }
     };
 
-    ws.current.onclose = () => {
-      console.log('WebSocket disconnected');
-      setConnected(false);
+    socket.onclose = () => {
+      if (ws.current !== socket) return;
+      ws.current = null;
       authenticated.current = false;
-
-      // Attempt to reconnect after 2 seconds
-      reconnectTimeout.current = setTimeout(() => {
-        console.log('Attempting to reconnect...');
-        connect();
-      }, 2000);
+      setConnected(false);
+      scheduleReconnect();
     };
 
-    ws.current.onerror = (error) => {
-      console.error('WebSocket error:', error);
+    socket.onerror = () => {
+      // onclose follows and handles the retry.
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
-    console.log('[useWebSocket] Effect running - calling connect()');
+    unmounted.current = false;
     connect();
 
-    // Handle page visibility changes (e.g., computer waking from sleep)
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        // Check if connection is stale when page becomes visible
-        if (ws.current && ws.current.readyState !== WebSocket.OPEN && ws.current.readyState !== WebSocket.CONNECTING) {
-          console.log('Page visible and WebSocket not open, reconnecting...');
-          connect();
-        }
+    // Reconnect promptly when the device wakes or comes back online, instead
+    // of waiting out the retry delay.
+    const reconnectIfNeeded = () => {
+      if (document.visibilityState !== 'visible') return;
+      const socket = ws.current;
+      if (!socket || (socket.readyState !== WebSocket.OPEN && socket.readyState !== WebSocket.CONNECTING)) {
+        reconnectAttempts.current = 0;
+        connect();
       }
     };
 
-    document.addEventListener('visibilitychange', handleVisibilityChange);
+    document.addEventListener('visibilitychange', reconnectIfNeeded);
+    window.addEventListener('online', reconnectIfNeeded);
 
     return () => {
-      console.log('[useWebSocket] Cleanup running - closing WebSocket');
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
+      unmounted.current = true;
+      document.removeEventListener('visibilitychange', reconnectIfNeeded);
+      window.removeEventListener('online', reconnectIfNeeded);
       if (reconnectTimeout.current) {
         clearTimeout(reconnectTimeout.current);
+        reconnectTimeout.current = null;
       }
       if (ws.current) {
-        ws.current.close();
+        const socket = ws.current;
+        socket.onopen = null;
+        socket.onmessage = null;
+        socket.onclose = null;
+        socket.onerror = null;
+        socket.close();
+        ws.current = null;
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -171,13 +231,14 @@ const useWebSocket = () => {
           data: updates,
           dashboardId: dashboardId || undefined
         }));
+        return true;
       } catch (error) {
-        console.warn('Failed to send update, reconnecting...', error);
-        connect();
+        console.warn('Failed to send update:', error);
       }
-    } else {
-      console.warn('WebSocket not ready, cannot send update. State:', ws.current?.readyState);
     }
+    // Not connected: the reconnect loop is already running, and the server
+    // resends the full state once it is back.
+    return false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // connect is accessed via closure, no need to include it as dependency
 
@@ -188,13 +249,13 @@ const useWebSocket = () => {
           type: 'requestAccess',
           dashboardId: dashboardId
         }));
+        return true;
       } catch (error) {
-        console.warn('Failed to send access request, reconnecting...', error);
-        connect();
+        console.warn('Failed to send access request:', error);
       }
-    } else {
-      console.warn('WebSocket not ready, cannot request access. State:', ws.current?.readyState);
     }
+    showNotice('Not connected to the server yet. Try again in a moment.');
+    return false;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []); // connect is accessed via closure, no need to include it as dependency
 
@@ -220,7 +281,8 @@ const useWebSocket = () => {
     });
   }, []);
 
-  return {
+  // One stable object, so context consumers only re-render when something changed.
+  return useMemo(() => ({
     state,
     sendUpdate,
     connected,
@@ -235,8 +297,15 @@ const useWebSocket = () => {
     configVersion,
     hsvCache,
     setFixtureHsv,
-    resetFixtureHsv
-  };
+    resetFixtureHsv,
+    serverNow,
+    notice,
+    clearNotice
+  }), [
+    state, sendUpdate, connected, role, shortId, requestAccess, activeClients,
+    showConnectedUsers, dashboardAccess, isEditorAnywhere, getDashboardRole,
+    configVersion, hsvCache, setFixtureHsv, resetFixtureHsv, serverNow, notice, clearNotice
+  ]);
 };
 
 export default useWebSocket;

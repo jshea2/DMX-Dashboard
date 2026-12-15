@@ -1,20 +1,9 @@
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
-import useWebSocket from '../hooks/useWebSocket';
+import { useWebSocketContext } from '../contexts/WebSocketContext';
 import ConnectedUsers from '../components/ConnectedUsers';
 import { QRCodeCanvas } from 'qrcode.react';
-
-// Color options for look themes
-const LOOK_COLORS = [
-  { id: 'blue', name: 'Blue', hex: '#4a90e2' },
-  { id: 'red', name: 'Red', hex: '#e24a4a' },
-  { id: 'green', name: 'Green', hex: '#4ae24a' },
-  { id: 'yellow', name: 'Yellow', hex: '#e2e24a' },
-  { id: 'purple', name: 'Purple', hex: '#9b4ae2' },
-  { id: 'orange', name: 'Orange', hex: '#e2904a' },
-  { id: 'cyan', name: 'Cyan', hex: '#4ae2e2' },
-  { id: 'pink', name: 'Pink', hex: '#e24a90' },
-];
+import { apiFetch } from '../utils/api';
 
 const TABS = [
   { id: 'showlayout', label: 'Dashboard' },
@@ -26,13 +15,515 @@ const TABS = [
   { id: 'export', label: 'Export / Import' },
 ];
 
+const PATCH_VIEWER_POLL_MS = 250; // ~4 Hz
+
+// ===== Pure helpers (no component state) =====
+
+const uuidv4 = () => {
+  // crypto.randomUUID only exists in secure contexts (https / localhost)
+  if (typeof window !== 'undefined' && window.crypto && typeof window.crypto.randomUUID === 'function') {
+    return window.crypto.randomUUID();
+  }
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+    const r = Math.random() * 16 | 0;
+    const v = c === 'x' ? r : ((r & 0x3) | 0x8);
+    return v.toString(16);
+  });
+};
+
+const clampInt = (value, min, max) => Math.min(max, Math.max(min, value));
+
+// Clients are managed by the server through their own endpoints and are not part of
+// what "Save" writes, so they are excluded from the unsaved-changes comparison.
+const serializeConfigForCompare = (cfg) => JSON.stringify({ ...cfg, clients: undefined });
+
+const getProfileChannelCount = (profile) => {
+  if (!profile) return 1;
+  if (profile.controls && Array.isArray(profile.controls)) {
+    return profile.controls.reduce((sum, control) => {
+      const count = Array.isArray(control?.components) ? control.components.length : 0;
+      return sum + count;
+    }, 0);
+  }
+  return profile.channels?.length || 1;
+};
+
+const getProfileChannelName = (profile, channelOffset) => {
+  if (!profile) return '';
+  if (profile.controls && Array.isArray(profile.controls)) {
+    for (const control of profile.controls) {
+      if (!control || !Array.isArray(control.components)) continue;
+      const comp = control.components.find(component => component.offset === channelOffset);
+      if (comp) return comp.name || '';
+    }
+    return '';
+  }
+  return profile.channels?.[channelOffset]?.name || '';
+};
+
+// True for profiles with an RGB / RGBW control block (or legacy red+green+blue channels)
+const profileHasRgb = (profile) => {
+  if (!profile) return false;
+  if (Array.isArray(profile.controls)) {
+    const componentKinds = new Set();
+    for (const control of profile.controls) {
+      if (!control) continue;
+      if (control.controlType === 'RGB' || control.controlType === 'RGBW') return true;
+      (control.components || []).forEach(comp => {
+        if (!comp) return;
+        componentKinds.add(comp.type);
+        componentKinds.add(comp.name);
+      });
+    }
+    if (componentKinds.has('red') && componentKinds.has('green') && componentKinds.has('blue')) return true;
+  }
+  if (Array.isArray(profile.channels)) {
+    return ['red', 'green', 'blue'].every(name => profile.channels.some(ch => ch?.name === name));
+  }
+  return false;
+};
+
+// Component offsets are absolute within the profile and follow control order.
+// Returns new control objects with offsets renumbered 0..n-1.
+const resequenceControlOffsets = (controls) => {
+  let runningOffset = 0;
+  return (controls || []).map(control => {
+    if (!control) return control;
+    return {
+      ...control,
+      components: (control.components || []).map(comp => ({ ...comp, offset: runningOffset++ }))
+    };
+  });
+};
+
+// Mirrors server/dmxEngine.js getUniverseKey (keys of GET /api/dmx-output)
+const getFixtureUniverseKey = (fixture, protocol) => {
+  if (protocol === 'artnet') {
+    return `artnet_${fixture.artnetNet || 0}_${fixture.artnetSubnet || 0}_${fixture.artnetUniverse || 0}`;
+  }
+  return String(fixture.universe);
+};
+
+const formatUniverseKey = (key) => {
+  const match = /^artnet_(\d+)_(\d+)_(\d+)$/.exec(String(key));
+  if (match) return `Net ${match[1]} / Sub ${match[2]} / Univ ${match[3]}`;
+  return `Universe ${key}`;
+};
+
+// occupied[1..512] === true where a fixture in the given universe already sits
+const buildOccupiedChannels = (fixtures, profiles, protocol, universeKey) => {
+  const occupied = new Array(513).fill(false);
+  (fixtures || []).forEach(f => {
+    if (getFixtureUniverseKey(f, protocol) !== universeKey) return;
+    const count = getProfileChannelCount(profiles?.find(p => p.id === f.profileId));
+    const start = Number(f.startAddress);
+    if (!Number.isFinite(start)) return;
+    for (let ch = Math.max(1, start); ch < start + count && ch <= 512; ch++) {
+      occupied[ch] = true;
+    }
+  });
+  return occupied;
+};
+
+// First start address with `count` free channels inside 1..512, searching from `from`
+// and then wrapping to the beginning. Returns null when no gap is big enough.
+const findFreeAddress = (occupied, count, from = 1) => {
+  const size = Math.max(1, count);
+  const lastStart = 512 - size + 1;
+  if (lastStart < 1) return null;
+  const fits = (start) => {
+    for (let ch = start; ch < start + size; ch++) {
+      if (occupied[ch]) return false;
+    }
+    return true;
+  };
+  const begin = clampInt(from, 1, lastStart + 1);
+  for (let start = begin; start <= lastStart; start++) {
+    if (fits(start)) return start;
+  }
+  for (let start = 1; start < begin && start <= lastStart; start++) {
+    if (fits(start)) return start;
+  }
+  return null;
+};
+
+const markOccupied = (occupied, start, count) => {
+  for (let ch = Math.max(1, start); ch < start + count && ch <= 512; ch++) {
+    occupied[ch] = true;
+  }
+};
+
+// navigator.clipboard is undefined on plain-http LAN origins, so fall back to execCommand
+const copyTextToClipboard = async (text) => {
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (err) {
+    // fall through to the legacy path
+  }
+  try {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.top = '-1000px';
+    textarea.style.opacity = '0';
+    document.body.appendChild(textarea);
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = document.execCommand('copy');
+    document.body.removeChild(textarea);
+    return ok;
+  } catch (err) {
+    return false;
+  }
+};
+
+// Keyboard / screen-reader support for the collapse arrows without changing their look
+const collapseToggleProps = (expanded, onToggle, label) => ({
+  role: 'button',
+  tabIndex: 0,
+  'aria-expanded': expanded,
+  'aria-label': label,
+  onClick: onToggle,
+  onKeyDown: (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      onToggle();
+    }
+  }
+});
+
+// ===== Small local components =====
+
+// Number input that keeps a string draft while typing: the field can be cleared and
+// retyped without jumping, never commits NaN, and clamps to [min, max] on blur.
+const NumberField = ({ value, min, max, onCommit, ...rest }) => {
+  const [draft, setDraft] = useState(null);
+  const parse = (text) => {
+    const parsed = parseInt(text, 10);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+
+  return (
+    <input
+      type="number"
+      min={min}
+      max={max}
+      {...rest}
+      value={draft !== null ? draft : (value ?? '')}
+      onChange={(e) => {
+        const text = e.target.value;
+        setDraft(text);
+        const parsed = parse(text);
+        if (parsed !== null && parsed >= min && parsed <= max && parsed !== value) {
+          onCommit(parsed);
+        }
+      }}
+      onBlur={() => {
+        if (draft !== null) {
+          const parsed = parse(draft);
+          // Unparseable input keeps the previous value
+          if (parsed !== null) {
+            const clamped = clampInt(parsed, min, max);
+            if (clamped !== value) onCommit(clamped);
+          }
+        }
+        setDraft(null);
+      }}
+    />
+  );
+};
+
+// Nickname input with a local draft; commits on blur / Enter instead of every keystroke.
+const ClientNicknameInput = ({ nickname, onCommit, onFocus, onBlur, ...rest }) => {
+  const [draft, setDraft] = useState(null);
+  const focusedRef = useRef(false);
+
+  const commit = () => {
+    if (draft === null) return;
+    if (draft === (nickname || '')) {
+      setDraft(null);
+      return;
+    }
+    const sent = draft;
+    // Keep showing the typed text until the server copy has been refreshed
+    Promise.resolve(onCommit(sent)).finally(() => {
+      setDraft(current => (current === sent && !focusedRef.current ? null : current));
+    });
+  };
+
+  return (
+    <input
+      type="text"
+      {...rest}
+      value={draft !== null ? draft : (nickname || '')}
+      onChange={(e) => setDraft(e.target.value)}
+      onFocus={(e) => {
+        focusedRef.current = true;
+        if (onFocus) onFocus(e);
+      }}
+      onBlur={(e) => {
+        focusedRef.current = false;
+        commit();
+        if (onBlur) onBlur(e);
+      }}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') {
+          e.target.blur();
+        } else if (e.key === 'Escape') {
+          setDraft(null);
+        }
+      }}
+    />
+  );
+};
+
+const getFixtureColor = (fixtureId) => {
+  const hash = String(fixtureId).split('').reduce((a, c) => a + c.charCodeAt(0), 0);
+  return `hsl(${hash % 360}, 50%, 35%)`;
+};
+
+// Patch viewer grid. Owns its own DMX polling so live values do not re-render the whole
+// settings page; only polls while it is on screen and the document is visible.
+const PatchViewer = React.memo(({ fixtures, fixtureProfiles, protocol, onMoveFixture }) => {
+  const [selectedKey, setSelectedKey] = useState(null);
+  const [dmxData, setDmxData] = useState({});
+  const [inView, setInView] = useState(true);
+  const containerRef = useRef(null);
+  const lastPayloadRef = useRef(null);
+
+  const universeOptions = React.useMemo(() => {
+    const keys = new Set((fixtures || []).map(f => getFixtureUniverseKey(f, protocol)));
+    if (protocol === 'artnet') {
+      if (keys.size === 0) keys.add('artnet_0_0_0');
+      return [...keys].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    }
+    // Always show universes 1-10, plus any that have fixtures
+    for (let u = 1; u <= 10; u++) keys.add(String(u));
+    return [...keys].filter(k => Number.isFinite(Number(k))).sort((a, b) => Number(a) - Number(b));
+  }, [fixtures, protocol]);
+
+  // Keep the user's choice while it is valid; otherwise follow the first fixture's universe
+  let universeKey = selectedKey;
+  if (universeKey === null || !universeOptions.includes(universeKey)) {
+    const firstKey = fixtures?.[0] ? getFixtureUniverseKey(fixtures[0], protocol) : null;
+    universeKey = firstKey && universeOptions.includes(firstKey) ? firstKey : universeOptions[0];
+  }
+
+  // channel -> fixtures occupying it, computed once per patch change instead of per cell
+  const { cells, fixturesInUniverse } = React.useMemo(() => {
+    const cellMap = new Array(513).fill(null);
+    const inUniverse = [];
+    (fixtures || []).forEach(fixture => {
+      if (getFixtureUniverseKey(fixture, protocol) !== universeKey) return;
+      const profile = fixtureProfiles?.find(p => p.id === fixture.profileId);
+      const channelCount = getProfileChannelCount(profile);
+      const entry = { fixture, profile, channelCount };
+      inUniverse.push(entry);
+      const start = Number(fixture.startAddress);
+      if (!Number.isFinite(start)) return;
+      for (let ch = Math.max(1, start); ch < start + channelCount && ch <= 512; ch++) {
+        if (!cellMap[ch]) cellMap[ch] = [];
+        cellMap[ch].push(entry);
+      }
+    });
+    return { cells: cellMap, fixturesInUniverse: inUniverse };
+  }, [fixtures, fixtureProfiles, protocol, universeKey]);
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    const observer = new IntersectionObserver(entries => {
+      if (entries.length > 0) setInView(entries[entries.length - 1].isIntersecting);
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!inView) return undefined;
+    let cancelled = false;
+    let inFlight = false;
+
+    const poll = () => {
+      if (document.visibilityState === 'hidden' || inFlight) return;
+      inFlight = true;
+      apiFetch('/api/dmx-output')
+        .then(res => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.text();
+        })
+        .then(text => {
+          // Skip the state update (and re-render) when the output did not change
+          if (cancelled || text === lastPayloadRef.current) return;
+          const parsed = JSON.parse(text);
+          lastPayloadRef.current = text;
+          setDmxData(parsed && typeof parsed === 'object' ? parsed : {});
+        })
+        .catch(err => console.error('Failed to fetch DMX output:', err))
+        .finally(() => { inFlight = false; });
+    };
+
+    poll();
+    const interval = setInterval(poll, PATCH_VIEWER_POLL_MS);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') poll();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [inView]);
+
+  const universeData = dmxData[universeKey] || [];
+
+  return (
+    <div ref={containerRef} style={{ marginTop: '24px', borderTop: '1px solid #333', paddingTop: '16px' }}>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
+        <h4 style={{ margin: 0 }}>Patch Viewer</h4>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+          <label style={{ fontSize: '12px', color: '#888' }}>Universe:</label>
+          <select
+            value={universeKey}
+            onChange={(e) => setSelectedKey(e.target.value)}
+            style={{ padding: '4px 8px', fontSize: '12px' }}
+          >
+            {universeOptions.map(key => (
+              <option key={key} value={key}>{formatUniverseKey(key)}</option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      {/* 512 channel grid - 16 columns x 32 rows */}
+      <div className="patch-viewer-grid" style={{
+        display: 'grid',
+        gridTemplateColumns: 'repeat(16, 1fr)',
+        gap: '3px',
+        background: '#222',
+        padding: '4px',
+        borderRadius: '6px',
+        fontSize: '11px'
+      }}>
+        {Array.from({ length: 512 }, (_, i) => {
+          const channel = i + 1;
+          const entriesAtChannel = cells[channel] || [];
+          const hasOverlap = entriesAtChannel.length > 1;
+          const entry = entriesAtChannel[0] || null;
+          const fixture = entry ? entry.fixture : null;
+          const channelCount = entry ? entry.channelCount : 0;
+          const channelName = fixture ? getProfileChannelName(entry.profile, channel - fixture.startAddress) : '';
+
+          // Get DMX value for this channel
+          const dmxValue = universeData[channel - 1] || 0;
+
+          // Determine border for fixture grouping
+          const isFirstChannel = fixture && channel === fixture.startAddress;
+          const isLastChannel = fixture && channel === fixture.startAddress + channelCount - 1;
+
+          const borderStyle = {};
+          if (fixture && !hasOverlap) {
+            if (isFirstChannel) borderStyle.borderLeft = '2px solid rgba(255,255,255,0.8)';
+            if (isLastChannel) borderStyle.borderRight = '2px solid rgba(255,255,255,0.8)';
+            // Top border for first row of fixture (16 columns)
+            if (channel <= fixture.startAddress + 15 && channel >= fixture.startAddress) {
+              borderStyle.borderTop = '2px solid rgba(255,255,255,0.8)';
+            }
+            // Bottom border for last row of fixture (16 columns)
+            const lastRowStart = fixture.startAddress + channelCount - ((channelCount - 1) % 16) - 1;
+            if (channel >= fixture.startAddress + channelCount - 16 || channel > lastRowStart) {
+              borderStyle.borderBottom = '2px solid rgba(255,255,255,0.8)';
+            }
+          }
+
+          // Calculate intensity overlay for DMX value
+          const intensityOpacity = dmxValue / 255 * 0.6;
+
+          return (
+            <div
+              key={channel}
+              style={{
+                background: hasOverlap ? '#b86800' : (fixture ? getFixtureColor(fixture.id) : '#1a1a2e'),
+                padding: '4px 2px',
+                textAlign: 'center',
+                color: fixture ? '#fff' : '#555',
+                cursor: fixture ? 'grab' : 'default',
+                minHeight: '48px',
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                position: 'relative',
+                borderRadius: '3px',
+                ...borderStyle
+              }}
+              title={fixture ? `${fixture.name}\n${channelName} (Ch ${channel})\nValue: ${dmxValue}\nDrag to move` : `Ch ${channel} - Value: ${dmxValue}`}
+              draggable={!!fixture}
+              onDragStart={(e) => {
+                if (fixture) {
+                  e.dataTransfer.setData('fixtureId', fixture.id);
+                  e.dataTransfer.effectAllowed = 'move';
+                }
+              }}
+              onDragOver={(e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'move';
+              }}
+              onDrop={(e) => {
+                e.preventDefault();
+                const fixtureId = e.dataTransfer.getData('fixtureId');
+                if (fixtureId) onMoveFixture(fixtureId, channel);
+              }}
+            >
+              {/* DMX value intensity overlay */}
+              <div style={{
+                position: 'absolute',
+                inset: 0,
+                background: `rgba(74, 226, 74, ${intensityOpacity})`,
+                pointerEvents: 'none'
+              }} />
+              <span style={{ fontSize: '9px', opacity: 0.7, position: 'relative', zIndex: 1 }}>{channel}</span>
+              <span style={{ fontSize: '11px', fontWeight: dmxValue > 0 ? 'bold' : 'normal', position: 'relative', zIndex: 1 }}>{dmxValue}</span>
+            </div>
+          );
+        })}
+      </div>
+
+      {/* Legend */}
+      <div style={{ marginTop: '12px', display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px' }}>
+        {fixturesInUniverse.map(({ fixture, channelCount }) => (
+          <div key={fixture.id} style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+            <div style={{ width: '12px', height: '12px', background: getFixtureColor(fixture.id), borderRadius: '2px', border: '1px solid rgba(255,255,255,0.5)' }} />
+            <span>{fixture.name} ({fixture.startAddress}-{fixture.startAddress + channelCount - 1})</span>
+          </div>
+        ))}
+        {fixturesInUniverse.length === 0 && (
+          <span style={{ color: '#666', fontStyle: 'italic' }}>No fixtures patched in this universe</span>
+        )}
+        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+          <div style={{ width: '12px', height: '12px', background: '#b86800', borderRadius: '2px' }} />
+          <span style={{ color: '#b86800' }}>Overlap</span>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 const SettingsPage = () => {
   const navigate = useNavigate();
   const location = useLocation();
-  const { activeClients, role, isEditorAnywhere, dashboardAccess, configVersion } = useWebSocket();
+  const { activeClients, role, isEditorAnywhere, dashboardAccess, configVersion, connected, shortId: ownShortId } = useWebSocketContext();
   const [config, setConfig] = useState(null);
   const [originalConfig, setOriginalConfig] = useState(null);  // Track original for comparison
   const [saved, setSaved] = useState(false);
+  const [errorMessage, setErrorMessage] = useState(null);
+  const [permissionDenied, setPermissionDenied] = useState(false);
+  const [copyStatus, setCopyStatus] = useState(null);
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [showUnsavedModal, setShowUnsavedModal] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState(null);
@@ -41,6 +532,21 @@ const SettingsPage = () => {
   const [selectedDashboard, setSelectedDashboard] = useState('global'); // 'global' or dashboardId
   const [lastDashboardSelection, setLastDashboardSelection] = useState(null);
   const [selectedCueListId, setSelectedCueListId] = useState(null);
+
+  // Latest values for async callbacks (fetch responses arrive after renders)
+  const configRef = useRef(null);
+  const originalConfigRef = useRef(null);
+  configRef.current = config;
+  originalConfigRef.current = originalConfig;
+  // Dashboard id -> slug as last loaded from / saved to the server
+  const savedLayoutSlugsRef = useRef(new Map());
+  const draggingControlRef = useRef(null);
+
+  const isDirty = () => (
+    !!configRef.current &&
+    originalConfigRef.current !== null &&
+    serializeConfigForCompare(configRef.current) !== originalConfigRef.current
+  );
 
   // Check URL query params for initial tab, or use last visited tab from localStorage
   const queryParams = new URLSearchParams(location.search);
@@ -54,12 +560,8 @@ const SettingsPage = () => {
   const [collapsedFixtures, setCollapsedFixtures] = useState({});
   const [fromDashboardName, setFromDashboardName] = useState(null);
   const [collapsedLayouts, setCollapsedLayouts] = useState({});
-  const [patchViewerUniverse, setPatchViewerUniverse] = useState(1);
-  const [dmxData, setDmxData] = useState({});
-  const [draggingFixture, setDraggingFixture] = useState(null);
-  const [draggingControlIndex, setDraggingControlIndex] = useState(null);
   const [showDuplicateModal, setShowDuplicateModal] = useState(false);
-  const [duplicateFixtureIndex, setDuplicateFixtureIndex] = useState(null);
+  const [duplicateFixtureId, setDuplicateFixtureId] = useState(null);
   const [duplicateCount, setDuplicateCount] = useState(1);
   const [duplicateAddressOffset, setDuplicateAddressOffset] = useState(0);
   const [profileJumpTargetId, setProfileJumpTargetId] = useState(null);
@@ -68,8 +570,6 @@ const SettingsPage = () => {
   const [fixtureTagFilter, setFixtureTagFilter] = useState('all');
   const [fixtureDashboardFilter, setFixtureDashboardFilter] = useState('all');
   const [showUnassignedFixtures, setShowUnassignedFixtures] = useState(false);
-  const [lookDashboardFilter, setLookDashboardFilter] = useState('all');
-  const [showUnassignedLooks, setShowUnassignedLooks] = useState(false);
 
   const toggleSection = (section) => {
     setCollapsedSections(prev => ({ ...prev, [section]: !prev[section] }));
@@ -96,13 +596,17 @@ const SettingsPage = () => {
     return () => clearTimeout(timeout);
   }, [activeTab, profileJumpTargetId, config?.fixtureProfiles, collapsedProfiles]);
 
+  // NOTE: the memos below depend on the `config` object itself, not on config.fixtures /
+  // config.showLayouts. Several handlers still mutate nested arrays in place and only
+  // replace the top-level object, so the nested references are not a reliable signal.
+
   // Computed values for fixture tagging and filtering
   const allFixtureTags = React.useMemo(() => {
     if (!config?.fixtures) return [];
     const tags = new Set();
     config.fixtures.forEach(f => f.tags?.forEach(t => tags.add(t)));
     return Array.from(tags).sort();
-  }, [config?.fixtures]);
+  }, [config]);
 
   // Get dashboard assignments for fixtures
   const getFixtureDashboards = React.useCallback((fixtureId) => {
@@ -114,7 +618,7 @@ const SettingsPage = () => {
         )
       )
     );
-  }, [config?.showLayouts]);
+  }, [config]);
 
   const filteredFixtures = React.useMemo(() => {
     if (!config?.fixtures) return [];
@@ -142,46 +646,12 @@ const SettingsPage = () => {
     }
 
     return result;
-  }, [config?.fixtures, fixtureTagFilter, fixtureDashboardFilter, showUnassignedFixtures, getFixtureDashboards]);
-
-  // Get dashboard assignments for looks
-  const getLookDashboards = React.useCallback((lookId) => {
-    if (!config?.showLayouts) return [];
-    return config.showLayouts.filter(layout =>
-      layout.sections?.some(section =>
-        section.items?.some(item =>
-          item.type === 'look' && item.id === lookId
-        )
-      )
-    );
-  }, [config?.showLayouts]);
-
-  const filteredLooks = React.useMemo(() => {
-    if (!config?.looks) return [];
-    let result = config.looks;
-
-    // Dashboard filter
-    if (lookDashboardFilter && lookDashboardFilter !== 'all') {
-      result = result.filter(look => {
-        const dashboards = getLookDashboards(look.id);
-        return dashboards.some(d => d.id === lookDashboardFilter);
-      });
-    }
-
-    // Unassigned filter
-    if (showUnassignedLooks) {
-      result = result.filter(look => {
-        const dashboards = getLookDashboards(look.id);
-        return dashboards.length === 0;
-      });
-    }
-
-    return result;
-  }, [config?.looks, lookDashboardFilter, showUnassignedLooks, getLookDashboards]);
+  }, [config, fixtureTagFilter, fixtureDashboardFilter, showUnassignedFixtures, getFixtureDashboards]);
 
   useEffect(() => {
     fetchConfig();
     fetchNetworkInterfaces();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -207,17 +677,18 @@ const SettingsPage = () => {
     }
   }, [location.state?.fromDashboard, config?.showLayouts]);
 
-  // Refetch config when active clients change (to update client list and pending requests)
-  // BUT only if we don't have unsaved changes (to avoid overwriting local edits)
+  // Refetch config when active clients change (to update client list and pending requests).
+  // fetchConfig never replaces unsaved local edits: while dirty it only merges `clients`.
   useEffect(() => {
-    if (activeClients.length > 0 && !hasUnsavedChanges) {
+    if (activeClients.length > 0) {
       fetchConfig();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeClients]);
 
+  // configUpdated from the server (same dirty-safe behaviour as above)
   useEffect(() => {
-    if (!hasUnsavedChanges) {
+    if (configVersion) {
       fetchConfig();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -248,47 +719,43 @@ const SettingsPage = () => {
     if (activeTab !== 'users') return;
 
     const interval = setInterval(() => {
-      // Only refetch if there are no unsaved changes
-      if (!hasUnsavedChanges) {
-        fetchConfig();
-      }
+      if (document.visibilityState === 'hidden') return;
+      fetchConfig();
     }, 2000); // Check every 2 seconds for pending requests
 
     return () => clearInterval(interval);
-  }, [activeTab, hasUnsavedChanges]);
-
-  // Fetch DMX data when on patching tab
-  useEffect(() => {
-    if (activeTab !== 'patching') return;
-
-    const fetchDmxOutput = () => {
-      fetch('/api/dmx-output')
-        .then(res => res.json())
-        .then(data => setDmxData(data))
-        .catch(err => console.error('Failed to fetch DMX output:', err));
-    };
-
-    fetchDmxOutput();
-    const interval = setInterval(fetchDmxOutput, 100); // Update 10 times per second
-    return () => clearInterval(interval);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab]);
 
   const fetchNetworkInterfaces = () => {
-    fetch('/api/network-interfaces')
-      .then(res => res.json())
-      .then(data => setNetworkInterfaces(data))
+    apiFetch('/api/network-interfaces')
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
+      .then(data => setNetworkInterfaces(Array.isArray(data) ? data : []))
       .catch(err => console.error('Failed to fetch network interfaces:', err));
   };
 
+  // Loads the config from the server. If there are unsaved local edits when the response
+  // arrives, only the server-owned `clients` list is merged in; local edits are kept.
   const fetchConfig = () => {
-    fetch('/api/config')
-      .then(res => res.json())
+    return apiFetch('/api/config')
+      .then(res => {
+        if (res.status === 403) {
+          setPermissionDenied(true);
+          throw new Error('Not permitted (HTTP 403)');
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
+      })
       .then(data => {
         // Ensure data has required structure
         if (!data) {
           console.error('[SettingsPage] Config fetch returned null/undefined');
           return;
         }
+        setPermissionDenied(false);
         if (!data.fixtureProfiles) {
           console.error('[SettingsPage] Config missing fixtureProfiles');
           data.fixtureProfiles = [];
@@ -298,8 +765,26 @@ const SettingsPage = () => {
           data.fixtures = [];
         }
 
+        const current = configRef.current;
+
+        if (isDirty()) {
+          if (Array.isArray(data.clients) && JSON.stringify(current.clients) !== JSON.stringify(data.clients)) {
+            setConfig(prev => (prev ? { ...prev, clients: data.clients } : prev));
+          }
+          return;
+        }
+
+        // Nothing changed on the server: avoid a pointless full re-render
+        if (current && JSON.stringify(current) === JSON.stringify(data)) {
+          return;
+        }
+
+        const serialized = serializeConfigForCompare(data);
+        configRef.current = data;
+        originalConfigRef.current = serialized;
+        savedLayoutSlugsRef.current = new Map((data.showLayouts || []).map(l => [l.id, l.urlSlug]));
         setConfig(data);
-        setOriginalConfig(JSON.stringify(data));
+        setOriginalConfig(serialized);
         setHasUnsavedChanges(false);
 
         // Preserve existing collapsed states, only add new items as collapsed
@@ -332,45 +817,101 @@ const SettingsPage = () => {
           });
           return updated;
         });
-
-        setCollapsedSections(prev => {
-          const updated = { ...prev };
-          data.looks?.forEach(look => {
-            if (!(look.id in updated)) {
-              updated[look.id] = true;
-            }
-          });
-          return updated;
-        });
-
-        // Set patch viewer universe to the first fixture's universe
-        if (data.fixtures?.length > 0) {
-          setPatchViewerUniverse(data.fixtures[0].universe || 1);
-        }
       })
       .catch(err => console.error('Failed to fetch config:', err));
   };
 
+  // JSON request helper for admin endpoints: rejects with the server's error text
+  const requestJson = (url, options) => {
+    return apiFetch(url, options).then(async (res) => {
+      let body = null;
+      try {
+        body = await res.json();
+      } catch (err) {
+        body = null;
+      }
+      if (!res.ok || body?.success === false) {
+        const fallback = res.status === 403
+          ? "You don't have permission to do that."
+          : `Request failed (HTTP ${res.status})`;
+        throw new Error(body?.error || fallback);
+      }
+      return body;
+    });
+  };
+
+  // Runs a client / access change, then refreshes (dirty-safe). Resolves true on success.
+  const runClientAction = (failureLabel, url, options) => {
+    return requestJson(url, options)
+      .then(() => fetchConfig())
+      .then(() => true)
+      .catch(err => {
+        console.error(`${failureLabel}:`, err);
+        setErrorMessage(`${failureLabel}: ${err.message}`);
+        // Re-sync so controls show what the server actually has
+        return fetchConfig().then(() => false);
+      });
+  };
+
+  const jsonPost = (payload) => ({
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+
+  const saveClientNickname = (clientId, nickname) => (
+    runClientAction('Failed to update nickname', `/api/clients/${clientId}/nickname`, jsonPost({ nickname }))
+  );
+
+  // Role change scoped to one dashboard. "Editor" is global by design, so it is applied
+  // to every dashboard after confirmation.
+  const changeDashboardRole = (dashboardId, clientId, newRole) => {
+    if (newRole === 'editor') {
+      if (!window.confirm('Making this user an Editor will grant them Editor access to ALL dashboards. Continue?')) {
+        return;
+      }
+      const layouts = configRef.current?.showLayouts || [];
+      Promise.all(layouts.map(layout =>
+        requestJson(`/api/dashboards/${layout.id}/clients/${clientId}/role`, jsonPost({ role: 'editor' }))
+      ))
+        .then(() => fetchConfig())
+        .catch(err => {
+          console.error('Failed to update roles:', err);
+          setErrorMessage(`Failed to update roles: ${err.message}`);
+          fetchConfig();
+        });
+      return;
+    }
+    runClientAction('Failed to update role', `/api/dashboards/${dashboardId}/clients/${clientId}/role`, jsonPost({ role: newRole }));
+  };
+
+  // Resolves true when the server accepted the config, false otherwise
   const handleSave = () => {
-    fetch('/api/config', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(config)
-    })
-      .then(res => res.json())
+    const snapshot = configRef.current;
+    if (!snapshot) return Promise.resolve(false);
+    return requestJson('/api/config', jsonPost(snapshot))
       .then(() => {
+        const serialized = serializeConfigForCompare(snapshot);
+        originalConfigRef.current = serialized;
+        savedLayoutSlugsRef.current = new Map((snapshot.showLayouts || []).map(l => [l.id, l.urlSlug]));
+        setOriginalConfig(serialized);
+        setErrorMessage(null);
         setSaved(true);
-        setOriginalConfig(JSON.stringify(config));
-        setHasUnsavedChanges(false);
         setTimeout(() => setSaved(false), 2000);
+        return true;
       })
-      .catch(err => console.error('Failed to save config:', err));
+      .catch(err => {
+        console.error('Failed to save config:', err);
+        setSaved(false);
+        setErrorMessage(`Configuration was NOT saved: ${err.message}`);
+        return false;
+      });
   };
 
   // Track changes to config
   useEffect(() => {
     if (config && originalConfig) {
-      const hasChanges = JSON.stringify(config) !== originalConfig;
+      const hasChanges = serializeConfigForCompare(config) !== originalConfig;
       setHasUnsavedChanges(hasChanges);
     }
   }, [config, originalConfig]);
@@ -406,26 +947,17 @@ const SettingsPage = () => {
     }
   };
 
+  // Only leave once the save has actually succeeded; on failure stay here with the error shown
   const handleSaveAndNavigate = () => {
-    handleSave();
-    setShowUnsavedModal(false);
-    if (pendingNavigation) {
-      setTimeout(() => navigate(pendingNavigation), 100);
-    }
+    const destination = pendingNavigation;
+    handleSave().then((ok) => {
+      setShowUnsavedModal(false);
+      if (ok && destination) {
+        navigate(destination);
+      }
+    });
   };
 
-
-  const handleCaptureLook = (lookId) => {
-    if (window.confirm('Capture current fixture values into this look?')) {
-      fetch(`/api/looks/${lookId}/capture`, { method: 'POST' })
-        .then(res => res.json())
-        .then(() => {
-          alert('Look captured successfully!');
-          fetchConfig();
-        })
-        .catch(err => console.error('Failed to capture look:', err));
-    }
-  };
 
   const updateConfig = (path, value) => {
     const newConfig = { ...config };
@@ -481,27 +1013,29 @@ const SettingsPage = () => {
     setConfig(newConfig);
   };
 
-  const updateFixture = (index, field, value) => {
-    const newConfig = { ...config };
-    newConfig.fixtures = [...config.fixtures];
-    newConfig.fixtures[index] = { ...newConfig.fixtures[index], [field]: value };
-    setConfig(newConfig);
-  };
+  // Fixtures are always addressed by id (never by list index: the list can be filtered)
+  const updateFixture = useCallback((fixtureId, field, value) => {
+    setConfig(prev => {
+      if (!prev?.fixtures) return prev;
+      return {
+        ...prev,
+        fixtures: prev.fixtures.map(f => (f.id === fixtureId ? { ...f, [field]: value } : f))
+      };
+    });
+  }, []);
 
-  const updateLook = (index, field, value) => {
-    const newConfig = { ...config };
-    newConfig.looks[index][field] = value;
-    setConfig(newConfig);
-  };
-
-  const updateLookTarget = (lookIndex, fixtureId, field, value) => {
-    const newConfig = { ...config };
-    if (!newConfig.looks[lookIndex].targets[fixtureId]) {
-      newConfig.looks[lookIndex].targets[fixtureId] = {};
+  // Patch viewer drag-and-drop: move a fixture, refusing footprints that run past 512
+  const moveFixtureToAddress = useCallback((fixtureId, startAddress) => {
+    const cfg = configRef.current;
+    const fixture = cfg?.fixtures?.find(f => f.id === fixtureId);
+    if (!fixture) return;
+    const channelCount = getProfileChannelCount(cfg.fixtureProfiles?.find(p => p.id === fixture.profileId));
+    if (startAddress < 1 || startAddress + channelCount - 1 > 512) {
+      alert(`"${fixture.name}" uses ${channelCount} channel(s) and would run past channel 512 from address ${startAddress}. The highest valid start address is ${Math.max(1, 512 - channelCount + 1)}.`);
+      return;
     }
-    newConfig.looks[lookIndex].targets[fixtureId][field] = parseFloat(value);
-    setConfig(newConfig);
-  };
+    updateFixture(fixtureId, 'startAddress', startAddress);
+  }, [updateFixture]);
 
   // === FIXTURE PROFILE FUNCTIONS ===
   // Helper to generate unique profile name
@@ -537,23 +1071,40 @@ const SettingsPage = () => {
   };
 
   const removeProfile = (index) => {
-    const newConfig = { ...config };
-    newConfig.fixtureProfiles.splice(index, 1);
-    setConfig(newConfig);
+    const profile = config.fixtureProfiles[index];
+    if (!profile) return;
+    const usedBy = (config.fixtures || []).filter(f => f.profileId === profile.id).length;
+    const message = usedBy > 0
+      ? `Delete fixture profile "${profile.name}"?\n\n${usedBy} fixture${usedBy === 1 ? ' still uses' : 's still use'} this profile and will have no channels until given another profile.`
+      : `Delete fixture profile "${profile.name}"?`;
+    if (!window.confirm(message)) return;
+    setConfig({
+      ...config,
+      fixtureProfiles: config.fixtureProfiles.filter(p => p.id !== profile.id)
+    });
   };
 
   const duplicateProfile = (index) => {
-    const newConfig = { ...config };
-    const original = newConfig.fixtureProfiles[index];
-    const name = getUniqueProfileName(original.name, newConfig.fixtureProfiles);
+    const original = config.fixtureProfiles[index];
+    if (!original) return;
+    const name = getUniqueProfileName(original.name, config.fixtureProfiles);
+    // Deep copy so the duplicate shares nothing with the original
     const duplicate = {
+      ...JSON.parse(JSON.stringify(original)),
       id: `profile-${Date.now()}`,
-      name,
-      channels: original.channels.map(ch => ({ ...ch }))
+      name
     };
+    if (Array.isArray(duplicate.controls)) {
+      duplicate.controls = duplicate.controls.map(control => (control ? { ...control, id: uuidv4() } : control));
+    }
+    if (!Array.isArray(original.channels)) {
+      delete duplicate.channels; // keep legacy channels only when the source has them
+    }
     // Insert right after the original
-    newConfig.fixtureProfiles.splice(index + 1, 0, duplicate);
-    setConfig(newConfig);
+    const fixtureProfiles = [...config.fixtureProfiles];
+    fixtureProfiles.splice(index + 1, 0, duplicate);
+    setConfig({ ...config, fixtureProfiles });
+    setCollapsedProfiles(prev => ({ ...prev, [duplicate.id]: prev[original.id] ?? false }));
   };
 
   // Drag and drop for profiles
@@ -581,49 +1132,31 @@ const SettingsPage = () => {
   };
 
   // Drag and drop for fixtures
-  const handleFixtureDragStart = (e, index) => {
-    setDraggedItem({ type: 'fixture', index });
+  // Fixtures are identified by id: the visible list may be filtered, so list positions
+  // do not match positions in config.fixtures.
+  const handleFixtureDragStart = (e, fixtureId) => {
+    setDraggedItem({ type: 'fixture', id: fixtureId });
     e.dataTransfer.effectAllowed = 'move';
   };
 
-  const handleFixtureDragOver = (e, index) => {
+  const handleFixtureDragOver = (e, fixtureId) => {
     e.preventDefault();
-    if (draggedItem?.type === 'fixture' && draggedItem.index !== index) {
+    if (draggedItem?.type === 'fixture' && draggedItem.id !== fixtureId) {
       e.dataTransfer.dropEffect = 'move';
     }
   };
 
-  const handleFixtureDrop = (e, targetIndex) => {
+  const handleFixtureDrop = (e, targetFixtureId) => {
     e.preventDefault();
-    if (draggedItem?.type === 'fixture' && draggedItem.index !== targetIndex) {
-      const newConfig = { ...config };
-      const [removed] = newConfig.fixtures.splice(draggedItem.index, 1);
-      newConfig.fixtures.splice(targetIndex, 0, removed);
-      setConfig(newConfig);
-    }
-    setDraggedItem(null);
-  };
-
-  // Drag and drop for looks
-  const handleLookDragStart = (e, index) => {
-    setDraggedItem({ type: 'look', index });
-    e.dataTransfer.effectAllowed = 'move';
-  };
-
-  const handleLookDragOver = (e, index) => {
-    e.preventDefault();
-    if (draggedItem?.type === 'look' && draggedItem.index !== index) {
-      e.dataTransfer.dropEffect = 'move';
-    }
-  };
-
-  const handleLookDrop = (e, targetIndex) => {
-    e.preventDefault();
-    if (draggedItem?.type === 'look' && draggedItem.index !== targetIndex) {
-      const newConfig = { ...config };
-      const [removed] = newConfig.looks.splice(draggedItem.index, 1);
-      newConfig.looks.splice(targetIndex, 0, removed);
-      setConfig(newConfig);
+    if (draggedItem?.type === 'fixture' && draggedItem.id !== targetFixtureId) {
+      const fromIndex = config.fixtures.findIndex(f => f.id === draggedItem.id);
+      const toIndex = config.fixtures.findIndex(f => f.id === targetFixtureId);
+      if (fromIndex !== -1 && toIndex !== -1) {
+        const fixtures = [...config.fixtures];
+        const [removed] = fixtures.splice(fromIndex, 1);
+        fixtures.splice(toIndex, 0, removed);
+        setConfig({ ...config, fixtures });
+      }
     }
     setDraggedItem(null);
   };
@@ -744,30 +1277,6 @@ const SettingsPage = () => {
     const newConfig = { ...config };
     newConfig.fixtureProfiles[profileIndex].channels[channelIndex][field] = value;
     setConfig(newConfig);
-  };
-
-  const getProfileChannelCount = (profile) => {
-    if (!profile) return 1;
-    if (profile.controls && Array.isArray(profile.controls)) {
-      return profile.controls.reduce((sum, control) => {
-        const count = Array.isArray(control.components) ? control.components.length : 0;
-        return sum + count;
-      }, 0);
-    }
-    return profile.channels?.length || 1;
-  };
-
-  const getProfileChannelName = (profile, channelOffset) => {
-    if (!profile) return '';
-    if (profile.controls && Array.isArray(profile.controls)) {
-      for (const control of profile.controls) {
-        if (!Array.isArray(control.components)) continue;
-        const comp = control.components.find(component => component.offset === channelOffset);
-        if (comp) return comp.name || '';
-      }
-      return '';
-    }
-    return profile.channels?.[channelOffset]?.name || '';
   };
 
   // === CONTROL BLOCK FUNCTIONS ===
@@ -901,14 +1410,6 @@ const SettingsPage = () => {
     }
   };
 
-  const uuidv4 = () => {
-    return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
-      const r = Math.random() * 16 | 0;
-      const v = c === 'x' ? r : (r & 0x3 | 0x8);
-      return v.toString(16);
-    });
-  };
-
   const addControlBlock = (profileIndex, typeName) => {
     const newConfig = { ...config };
     const profile = newConfig.fixtureProfiles[profileIndex];
@@ -967,23 +1468,40 @@ const SettingsPage = () => {
     setHasUnsavedChanges(true);
   };
 
-  const removeControlBlock = (profileIndex, controlIndex) => {
-    const newConfig = { ...config };
-    const profile = newConfig.fixtureProfiles[profileIndex];
-
-    profile.controls.splice(controlIndex, 1);
-
-    // Recalculate all offsets
-    let runningOffset = 0;
-    profile.controls.forEach(control => {
-      control.components.forEach(comp => {
-        comp.offset = runningOffset;
-        runningOffset++;
-      });
+  // Applies a change to one profile's control list (immutably) and renumbers the
+  // component offsets. Used by both remove and reorder.
+  const updateProfileControls = (profileIndex, transform) => {
+    setConfig(prev => {
+      if (!prev?.fixtureProfiles?.[profileIndex]) return prev;
+      return {
+        ...prev,
+        fixtureProfiles: prev.fixtureProfiles.map((profile, idx) => (
+          idx === profileIndex
+            ? { ...profile, controls: resequenceControlOffsets(transform(profile.controls || [])) }
+            : profile
+        ))
+      };
     });
-
-    setConfig(newConfig);
     setHasUnsavedChanges(true);
+  };
+
+  const removeControlBlock = (profileIndex, controlIndex) => {
+    // Remove, then recalculate all offsets
+    updateProfileControls(profileIndex, controls => controls.filter((_, idx) => idx !== controlIndex));
+  };
+
+  // Move a control block within its profile and recalculate offsets, so the DMX output
+  // order follows the order shown in the editor.
+  const reorderControlBlock = (profileIndex, fromIndex, toIndex) => {
+    updateProfileControls(profileIndex, controls => {
+      if (fromIndex < 0 || fromIndex >= controls.length || toIndex < 0 || toIndex >= controls.length) {
+        return controls;
+      }
+      const next = [...controls];
+      const [movedControl] = next.splice(fromIndex, 1);
+      next.splice(toIndex, 0, movedControl);
+      return next;
+    });
   };
 
   const updateControlBlockLabel = (profileIndex, controlIndex, newLabel) => {
@@ -1021,7 +1539,8 @@ const SettingsPage = () => {
       .replace(/[^\w\s-]/g, '')
       .replace(/\s+/g, '-')
       .replace(/-+/g, '-')
-      .substring(0, 50);
+      .substring(0, 50)
+      .replace(/^-+|-+$/g, '') || 'dashboard'; // never produce an empty slug
 
     const reservedSlugs = ['home', 'settings', 'dmx-output'];
     let slug = baseSlug;
@@ -1114,10 +1633,20 @@ const SettingsPage = () => {
   const removeShowLayout = (index) => {
     const newConfig = { ...config };
     const layout = newConfig.showLayouts[index];
+    if (!layout) return;
 
     // Prevent deleting active layout
     if (layout.id === newConfig.activeLayoutId && newConfig.showLayouts.length > 1) {
       alert('Cannot delete the active layout. Please set another layout as active first.');
+      return;
+    }
+
+    const ownedLooks = (newConfig.looks || []).filter(look => look.dashboardId === layout.id).length;
+    if (!window.confirm(
+      `Delete dashboard "${layout.name}"?` +
+      (ownedLooks > 0 ? `\n\nIts ${ownedLooks} look${ownedLooks === 1 ? '' : 's'} will be deleted too.` : '') +
+      '\n\nThe change takes effect when you save.'
+    )) {
       return;
     }
 
@@ -1126,7 +1655,7 @@ const SettingsPage = () => {
       newConfig.looks = newConfig.looks.filter(look => look.dashboardId !== layout.id);
     }
 
-    newConfig.showLayouts.splice(index, 1);
+    newConfig.showLayouts = newConfig.showLayouts.filter(l => l.id !== layout.id);
 
     // If we deleted the active layout and it was the last one, clear activeLayoutId
     if (layout.id === newConfig.activeLayoutId) {
@@ -1135,7 +1664,7 @@ const SettingsPage = () => {
 
     // If only one dashboard remains, disable "Return to Menu" button on it
     if (newConfig.showLayouts.length === 1) {
-      newConfig.showLayouts[0].showReturnToMenuButton = false;
+      newConfig.showLayouts = [{ ...newConfig.showLayouts[0], showReturnToMenuButton: false }];
     }
 
     setConfig(newConfig);
@@ -1188,33 +1717,34 @@ const SettingsPage = () => {
   };
 
   const updateShowLayout = (index, field, value) => {
-    const newConfig = { ...config };
+    const layout = config.showLayouts[index];
+    if (!layout) return;
+    const updated = { ...layout, [field]: value };
 
-    // If updating name, regenerate URL slug
+    // Renaming must not change the URL of a dashboard that has already been saved
+    // (printed QR codes / bookmarks point at it). The slug is only generated from the
+    // name while the dashboard has no slug yet or has never been saved to the server.
     if (field === 'name') {
-      const existingSlugs = newConfig.showLayouts
-        .filter((_, i) => i !== index)
-        .map(l => l.urlSlug);
-      newConfig.showLayouts[index].urlSlug = generateUrlSlug(value, existingSlugs);
+      const neverSaved = !savedLayoutSlugsRef.current.has(layout.id);
+      if (!layout.urlSlug || neverSaved) {
+        const hasSluggableText = /[a-z0-9_]/i.test(String(value || ''));
+        if (hasSluggableText) {
+          const existingSlugs = config.showLayouts
+            .filter((_, i) => i !== index)
+            .map(l => l.urlSlug);
+          updated.urlSlug = generateUrlSlug(value, existingSlugs);
+        } else if (!layout.urlSlug) {
+          const existingSlugs = config.showLayouts.map(l => l.urlSlug);
+          updated.urlSlug = generateUrlSlug('dashboard', existingSlugs);
+        }
+        // otherwise (empty name): keep the previous slug
+      }
     }
 
-    newConfig.showLayouts[index][field] = value;
-    setConfig(newConfig);
-  };
-
-  const setActiveLayout = (layoutId) => {
-    const newConfig = { ...config };
-    // Set the active layout ID
-    newConfig.activeLayoutId = layoutId;
-
-    // Also update on server
-    fetch('/api/config/active-layout', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ activeLayoutId: layoutId })
-    }).catch(err => console.error('Failed to update active layout:', err));
-
-    setConfig(newConfig);
+    setConfig({
+      ...config,
+      showLayouts: config.showLayouts.map((l, i) => (i === index ? updated : l))
+    });
   };
 
   const handleLogoUpload = (layoutIndex, event) => {
@@ -1232,47 +1762,6 @@ const SettingsPage = () => {
       };
       reader.readAsDataURL(file);
     }
-  };
-
-  const updateLayoutItem = (layoutIndex, itemId, field, value) => {
-    const newConfig = { ...config };
-    const item = newConfig.showLayouts[layoutIndex].items.find(i => i.id === itemId);
-    if (item) {
-      item[field] = value;
-      setConfig(newConfig);
-    }
-  };
-
-  const handleLayoutItemDragStart = (e, layoutIndex, itemIndex) => {
-    setDraggedItem({ type: 'layoutItem', layoutIndex, itemIndex });
-    e.dataTransfer.effectAllowed = 'move';
-  };
-
-  const handleLayoutItemDragOver = (e, layoutIndex, itemIndex) => {
-    e.preventDefault();
-    if (draggedItem?.type === 'layoutItem' &&
-        draggedItem.layoutIndex === layoutIndex &&
-        draggedItem.itemIndex !== itemIndex) {
-      e.dataTransfer.dropEffect = 'move';
-    }
-  };
-
-  const handleLayoutItemDrop = (e, layoutIndex, targetIndex) => {
-    e.preventDefault();
-    if (draggedItem?.type === 'layoutItem' &&
-        draggedItem.layoutIndex === layoutIndex &&
-        draggedItem.itemIndex !== targetIndex) {
-      const newConfig = { ...config };
-      const items = newConfig.showLayouts[layoutIndex].items;
-      const [removed] = items.splice(draggedItem.itemIndex, 1);
-      items.splice(targetIndex, 0, removed);
-      // Recalculate order values
-      items.forEach((item, idx) => {
-        item.order = idx;
-      });
-      setConfig(newConfig);
-    }
-    setDraggedItem(null);
   };
 
   // === SECTION MANAGEMENT FUNCTIONS ===
@@ -1432,117 +1921,168 @@ const SettingsPage = () => {
     return `${baseName}${counter}`;
   };
 
-  // Helper to find next available address in a universe
-  const getNextAddress = (fixtures, universe, profileId, profiles) => {
-    const profile = profiles?.find(p => p.id === profileId);
-    const channelCount = getProfileChannelCount(profile);
-    
-    // Get all fixtures in this universe
-    const universeFixtures = fixtures.filter(f => f.universe === universe);
-    if (universeFixtures.length === 0) return 1;
-    
-    // Find the highest end address
-    let maxEndAddress = 0;
-    universeFixtures.forEach(f => {
-      const fProfile = profiles?.find(p => p.id === f.profileId);
-      const fChannelCount = getProfileChannelCount(fProfile);
-      const endAddress = f.startAddress + fChannelCount - 1;
-      if (endAddress > maxEndAddress) maxEndAddress = endAddress;
+  // Adds an empty target entry for the given fixture ids to every look (immutably)
+  const withLookTargetsFor = (looks, fixtureIds) => {
+    if (!Array.isArray(looks)) return looks;
+    return looks.map(look => {
+      const targets = { ...(look.targets || {}) };
+      fixtureIds.forEach(id => { targets[id] = {}; });
+      return { ...look, targets };
     });
-    
-    const nextAddress = maxEndAddress + 1;
-    // If it would exceed 512, wrap or return 1
-    return nextAddress <= 512 ? nextAddress : 1;
   };
 
   const addFixture = () => {
-    const newConfig = { ...config };
+    const fixtures = config.fixtures || [];
+    const protocol = config.network?.protocol;
     const newId = `fixture-${Date.now()}`;
-    const defaultProfile = newConfig.fixtureProfiles?.[0]?.id || 'intensity-1ch';
-    
+    const defaultProfile = config.fixtureProfiles?.[0]?.id || 'intensity-1ch';
+    const channelCount = getProfileChannelCount(config.fixtureProfiles?.find(p => p.id === defaultProfile));
+
     // Get universe from last fixture, or default to 1
-    const lastFixture = newConfig.fixtures[newConfig.fixtures.length - 1];
+    const lastFixture = fixtures[fixtures.length - 1];
     const universe = lastFixture?.universe || 1;
-    
-    // Get next available address
-    const startAddress = getNextAddress(newConfig.fixtures, universe, defaultProfile, newConfig.fixtureProfiles);
-    
-    // Get unique name
-    const name = getUniqueFixtureName('New Fixture', newConfig.fixtures);
-    
-    newConfig.fixtures.push({
+
+    const newFixture = {
       id: newId,
-      name,
+      name: getUniqueFixtureName('New Fixture', fixtures),
       profileId: defaultProfile,
       universe,
-      startAddress,
+      startAddress: 1,
       showOnMain: true
+    };
+
+    // Next address after the highest patched channel; if that would run past 512,
+    // use the first gap that is big enough.
+    const occupied = buildOccupiedChannels(fixtures, config.fixtureProfiles, protocol, getFixtureUniverseKey(newFixture, protocol));
+    let highest = 0;
+    for (let ch = 512; ch >= 1; ch--) {
+      if (occupied[ch]) { highest = ch; break; }
+    }
+    let needsPatching = false;
+    let startAddress = highest + 1;
+    if (startAddress + channelCount - 1 > 512) {
+      const gap = findFreeAddress(occupied, channelCount, 1);
+      if (gap === null) {
+        startAddress = 1;
+        needsPatching = true;
+      } else {
+        startAddress = gap;
+      }
+    }
+    newFixture.startAddress = startAddress;
+
+    setConfig({
+      ...config,
+      fixtures: [...fixtures, newFixture],
+      // Initialize look targets for new fixture
+      looks: withLookTargetsFor(config.looks, [newId])
     });
-    // Initialize look targets for new fixture
-    newConfig.looks.forEach(look => {
-      look.targets[newId] = {};
-    });
-    setConfig(newConfig);
+
+    if (needsPatching) {
+      alert(`There is no free space for ${channelCount} channel(s) in this universe. "${newFixture.name}" was added at address 1 and overlaps another fixture - give it a new universe or address.`);
+    }
   };
 
-  const removeFixture = (index) => {
-    const newConfig = { ...config };
-    const fixtureId = newConfig.fixtures[index].id;
-    newConfig.fixtures.splice(index, 1);
-    // Remove from look targets
-    newConfig.looks.forEach(look => {
-      delete look.targets[fixtureId];
+  const removeFixture = (fixtureId) => {
+    const fixture = config.fixtures.find(f => f.id === fixtureId);
+    if (!fixture) return;
+    if (!window.confirm(`Delete fixture "${fixture.name}"? It will also be removed from all looks and dashboards.`)) {
+      return;
+    }
+    setConfig({
+      ...config,
+      fixtures: config.fixtures.filter(f => f.id !== fixtureId),
+      // Remove from look targets
+      looks: Array.isArray(config.looks)
+        ? config.looks.map(look => {
+            if (!look.targets || !(fixtureId in look.targets)) return look;
+            const targets = { ...look.targets };
+            delete targets[fixtureId];
+            return { ...look, targets };
+          })
+        : config.looks,
+      // Remove from all layout sections
+      showLayouts: config.showLayouts?.map(layout => ({
+        ...layout,
+        sections: layout.sections?.map(section => ({
+          ...section,
+          items: (section.items || []).filter(item => !(item.type === 'fixture' && item.id === fixtureId))
+        }))
+      }))
     });
-    // Remove from all layout sections
-    newConfig.showLayouts?.forEach(layout => {
-      layout.sections?.forEach(section => {
-        section.items = section.items.filter(item => !(item.type === 'fixture' && item.id === fixtureId));
-      });
-    });
-    setConfig(newConfig);
   };
 
   // Open duplicate modal
-  const openDuplicateModal = (index) => {
-    const fixture = config.fixtures[index];
+  const openDuplicateModal = (fixtureId) => {
+    const fixture = config.fixtures.find(f => f.id === fixtureId);
+    if (!fixture) return;
     const profile = config.fixtureProfiles?.find(p => p.id === fixture.profileId);
     const channelCount = getProfileChannelCount(profile);
-    setDuplicateFixtureIndex(index);
+    setDuplicateFixtureId(fixtureId);
     setDuplicateCount(1);
     setDuplicateAddressOffset(channelCount); // Default offset is channel count
     setShowDuplicateModal(true);
   };
 
-  // Execute fixture duplication
+  const closeDuplicateModal = () => {
+    setShowDuplicateModal(false);
+    setDuplicateFixtureId(null);
+  };
+
+  // Execute fixture duplication.
+  // Each copy is addressed relative to the SOURCE fixture (then the previous copy):
+  //  - offset > 0: previous start + offset, when the whole footprint fits within 1..512
+  //  - otherwise (or offset 0 = auto): the next free gap in the same universe
+  //  - no gap left: the copy keeps the source address and the user is told to re-patch it
   const duplicateFixture = () => {
-    if (duplicateFixtureIndex === null) return;
-    if (!duplicateCount || duplicateCount <= 0) {
-      setShowDuplicateModal(false);
+    const copies = parseInt(duplicateCount, 10);
+    const sourceFixture = config.fixtures.find(f => f.id === duplicateFixtureId);
+    if (!sourceFixture || !copies || copies <= 0) {
+      closeDuplicateModal();
       return;
     }
-    
-    const newConfig = { ...config };
-    const sourceFixture = newConfig.fixtures[duplicateFixtureIndex];
-    const profile = newConfig.fixtureProfiles?.find(p => p.id === sourceFixture.profileId);
+
+    const protocol = config.network?.protocol;
+    const profile = config.fixtureProfiles?.find(p => p.id === sourceFixture.profileId);
     const channelCount = getProfileChannelCount(profile);
-    
-    for (let i = 0; i < duplicateCount; i++) {
-      const newId = `fixture-${Date.now()}-${i}`;
-      const newName = getUniqueFixtureName(sourceFixture.name, newConfig.fixtures);
-      
-      // Calculate address: if offset is 0, use next available; otherwise use offset
-      let newAddress;
-      if (duplicateAddressOffset === 0) {
-        newAddress = getNextAddress(newConfig.fixtures, sourceFixture.universe, sourceFixture.profileId, newConfig.fixtureProfiles);
-      } else {
-        // Get the last fixture we added (or source if first)
-        const lastInChain = newConfig.fixtures[newConfig.fixtures.length - 1];
-        newAddress = lastInChain.startAddress + duplicateAddressOffset;
-        // Wrap around if exceeds 512
-        if (newAddress > 512) newAddress = newAddress - 512;
+    const addressOffset = parseInt(duplicateAddressOffset, 10) || 0;
+    const sourceStart = Number.isFinite(Number(sourceFixture.startAddress)) ? Number(sourceFixture.startAddress) : 1;
+    const occupied = buildOccupiedChannels(
+      config.fixtures,
+      config.fixtureProfiles,
+      protocol,
+      getFixtureUniverseKey(sourceFixture, protocol)
+    );
+
+    const fixtures = [...config.fixtures];
+    const newIds = [];
+    const stamp = Date.now();
+    let previousStart = sourceStart;
+    let unplaced = 0;
+
+    for (let i = 0; i < copies; i++) {
+      const newId = `fixture-${stamp}-${i}`;
+      const newName = getUniqueFixtureName(sourceFixture.name, fixtures);
+
+      let newAddress = null;
+      if (addressOffset > 0) {
+        const candidate = previousStart + addressOffset;
+        if (candidate >= 1 && candidate + channelCount - 1 <= 512) {
+          newAddress = candidate;
+        }
       }
-      
-      newConfig.fixtures.push({
+      if (newAddress === null) {
+        newAddress = findFreeAddress(occupied, channelCount, previousStart + channelCount);
+      }
+      if (newAddress === null) {
+        newAddress = sourceStart;
+        unplaced++;
+      } else {
+        markOccupied(occupied, newAddress, channelCount);
+        previousStart = newAddress;
+      }
+
+      fixtures.push({
         id: newId,
         name: newName,
         profileId: sourceFixture.profileId,
@@ -1553,16 +2093,20 @@ const SettingsPage = () => {
         startAddress: newAddress,
         showOnMain: sourceFixture.showOnMain
       });
-      
-      // Initialize look targets for new fixture
-      newConfig.looks.forEach(look => {
-        look.targets[newId] = {};
-      });
+      newIds.push(newId);
     }
-    
-    setConfig(newConfig);
-    setShowDuplicateModal(false);
-    setDuplicateFixtureIndex(null);
+
+    setConfig({
+      ...config,
+      fixtures,
+      // Initialize look targets for new fixtures
+      looks: withLookTargetsFor(config.looks, newIds)
+    });
+    closeDuplicateModal();
+
+    if (unplaced > 0) {
+      alert(`${unplaced} of ${copies} duplicate${copies === 1 ? '' : 's'} could not be placed: there is no free block of ${channelCount} channel(s) left in this universe. ${unplaced === 1 ? 'It was' : 'They were'} left at the source address (${sourceStart}) and must be re-patched.`);
+    }
   };
 
   // === QR CODE FUNCTIONS ===
@@ -1603,10 +2147,27 @@ const SettingsPage = () => {
     }
   };
 
+  // Single source of truth for the server port: configured port, else the port this
+  // page was loaded from, else 3000.
+  const getServerPort = () => {
+    const port = Number(config?.server?.port || window.location.port || 3000);
+    return Number.isFinite(port) && port > 0 ? port : 3000;
+  };
+
+  const handleCopyDashboardUrl = async (layoutId, url) => {
+    const ok = await copyTextToClipboard(url);
+    setCopyStatus({ layoutId, ok });
+    setTimeout(() => {
+      setCopyStatus(current => (current && current.layoutId === layoutId ? null : current));
+    }, ok ? 2000 : 6000);
+  };
+
   const getQRCodeURL = (interfaceAddress, dashboardSlug = null) => {
-    const configuredPort = Number(config?.server?.port || window.location.port || 3000);
-    const includePort = configuredPort !== 80 && configuredPort !== 443;
-    let url = `http://${interfaceAddress}${includePort ? `:${configuredPort}` : ''}`;
+    const scheme = window.location.protocol === 'https:' ? 'https:' : 'http:';
+    const configuredPort = getServerPort();
+    const defaultPort = scheme === 'https:' ? 443 : 80;
+    const includePort = configuredPort !== defaultPort;
+    let url = `${scheme}//${interfaceAddress}${includePort ? `:${configuredPort}` : ''}`;
 
     if (dashboardSlug) {
       url += `/dashboard/${dashboardSlug}`;
@@ -1615,97 +2176,42 @@ const SettingsPage = () => {
     return url;
   };
 
-  // === LOOK FUNCTIONS ===
-  const addLook = () => {
-    const newConfig = { ...config };
-    if (!Array.isArray(newConfig.looks)) {
-      newConfig.looks = [];
-    }
-    const newId = `look-${Date.now()}`;
-    const targets = {};
-    // Initialize targets for all fixtures
-    (newConfig.fixtures || []).forEach(fixture => {
-      const profile = newConfig.fixtureProfiles?.find(p => p.id === fixture.profileId);
-      if (!profile) return;
-
-      let isRgb = false;
-      const channelNames = [];
-
-      if (Array.isArray(profile.controls)) {
-        profile.controls.forEach(control => {
-          if (!control) return;
-          if (control.controlType === 'RGB' || control.controlType === 'RGBW') {
-            isRgb = true;
-          }
-          if (Array.isArray(control.components)) {
-            const hasRed = control.components.some(comp => comp?.name === 'red');
-            const hasGreen = control.components.some(comp => comp?.name === 'green');
-            const hasBlue = control.components.some(comp => comp?.name === 'blue');
-            if (hasRed && hasGreen && hasBlue) {
-              isRgb = true;
-            }
-            control.components.forEach(comp => {
-              if (comp?.name) {
-                channelNames.push(comp.name);
-              }
-            });
-          }
-        });
-      } else if (Array.isArray(profile.channels)) {
-        const hasRed = profile.channels.some(ch => ch?.name === 'red');
-        const hasGreen = profile.channels.some(ch => ch?.name === 'green');
-        const hasBlue = profile.channels.some(ch => ch?.name === 'blue');
-        if (hasRed && hasGreen && hasBlue) {
-          isRgb = true;
-        }
-        profile.channels.forEach(ch => {
-          if (ch?.name) {
-            channelNames.push(ch.name);
-          }
-        });
-      }
-
-      if (isRgb) {
-        targets[fixture.id] = { hue: 0, brightness: 0 };
-      } else {
-        targets[fixture.id] = {};
-        channelNames.forEach(name => {
-          if (name) targets[fixture.id][name] = 0;
-        });
-      }
-    });
-    newConfig.looks.push({
-      id: newId,
-      name: 'New Look',
-      showRecordButton: true,
-      excludeFromCues: false,
-      targets
-    });
-    setConfig(newConfig);
-  };
-
-  const removeLook = (index) => {
-    const newConfig = { ...config };
-    const lookId = newConfig.looks[index].id;
-    newConfig.looks.splice(index, 1);
-    // Remove from all layout sections
-    newConfig.showLayouts?.forEach(layout => {
-      layout.sections?.forEach(section => {
-        section.items = section.items.filter(item => !(item.type === 'look' && item.id === lookId));
-      });
-    });
-    setConfig(newConfig);
-  };
-
   if (!config) {
     return (
       <div className="settings-page settings-modern">
         <div className="settings-header settings-modern-header centered">
-          <h1 className="settings-modern-title">Loading...</h1>
+          <h1 className="settings-modern-title">{permissionDenied ? 'Settings' : 'Loading...'}</h1>
         </div>
+        {permissionDenied && (
+          <div className="card" style={{ textAlign: 'center' }}>
+            <p style={{ marginBottom: '16px' }}>You don't have permission to view settings.</p>
+            <button className="btn btn-secondary" onClick={() => navigate('/dashboard')}>
+              Back to Dashboard Menu
+            </button>
+          </div>
+        )}
       </div>
     );
   }
+
+  // Tabs this client may use. The server enforces permissions; this only keeps the UI honest.
+  const isModeratorAnywhere = role === 'moderator' ||
+    (dashboardAccess && Object.values(dashboardAccess).some(r => r === 'moderator' || r === 'editor'));
+  const visibleTabs = TABS.filter(tab => {
+    // Editors (anywhere) see all tabs
+    if (isEditorAnywhere) return true;
+    // Moderators (on any dashboard) can only see Users and Access tab
+    if (isModeratorAnywhere) return tab.id === 'users';
+    // Viewers/controllers see no settings tabs
+    return false;
+  });
+  // Until the socket has told us our role, don't claim "no permission"
+  const roleKnown = connected && !!ownShortId;
+  const canViewActiveTab = !roleKnown || visibleTabs.some(tab => tab.id === activeTab);
+  const canSave = isEditorAnywhere;
+  const duplicateSourceFixture = duplicateFixtureId !== null
+    ? config.fixtures.find(f => f.id === duplicateFixtureId)
+    : null;
 
   return (
     <div className="settings-page settings-modern">
@@ -1750,7 +2256,7 @@ const SettingsPage = () => {
       )}
 
       {/* Duplicate Fixture Modal */}
-      {showDuplicateModal && duplicateFixtureIndex !== null && (
+      {showDuplicateModal && duplicateSourceFixture && (
         <div style={{
           position: 'fixed',
           top: 0,
@@ -1772,7 +2278,7 @@ const SettingsPage = () => {
           }}>
             <h3 style={{ margin: '0 0 16px 0' }}>Duplicate Fixture</h3>
             <p style={{ color: '#aaa', marginBottom: '16px' }}>
-              Duplicating: <strong>{config.fixtures[duplicateFixtureIndex]?.name}</strong>
+              Duplicating: <strong>{duplicateSourceFixture.name}</strong>
             </p>
             
             <div className="form-group" style={{ marginBottom: '16px' }}>
@@ -1808,12 +2314,12 @@ const SettingsPage = () => {
                 style={{ width: '100%' }}
               />
               <small style={{ color: '#888' }}>
-                0 = auto (next available), or specify channel offset between fixtures
+                0 = auto (next free gap), or specify channel offset between fixtures. Copies that would run past channel 512 are moved to the next free gap.
               </small>
             </div>
             
             <div style={{ display: 'flex', gap: '12px', justifyContent: 'flex-end' }}>
-              <button className="btn btn-secondary" onClick={() => setShowDuplicateModal(false)}>
+              <button className="btn btn-secondary" onClick={closeDuplicateModal}>
                 Cancel
               </button>
               <button className="btn btn-primary" onClick={duplicateFixture}>
@@ -1855,16 +2361,54 @@ const SettingsPage = () => {
         </div>
       )}
 
-      {/* Fixed Save Button - matches dashboard settings button size */}
+      {/* Error banner (failed save / failed access change). Fixed so it is visible wherever the page is scrolled. */}
+      {errorMessage && (
+        <div
+          role="alert"
+          style={{
+            position: 'fixed',
+            top: '12px',
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 1100,
+            maxWidth: 'min(640px, calc(100vw - 24px))',
+            display: 'flex',
+            alignItems: 'center',
+            gap: '12px',
+            padding: '12px 16px',
+            background: '#4a1f1f',
+            color: '#ffd9d9',
+            border: '1px solid #e24a4a',
+            borderRadius: '8px',
+            boxShadow: '0 6px 24px rgba(0, 0, 0, 0.5)',
+            fontSize: '14px'
+          }}
+        >
+          <span style={{ flex: 1 }}>{errorMessage}</span>
+          <button
+            className="btn btn-secondary btn-small"
+            onClick={() => setErrorMessage(null)}
+            aria-label="Dismiss error"
+            style={{ padding: '4px 10px' }}
+          >
+            ×
+          </button>
+        </div>
+      )}
+
+      {/* Fixed Save Button - matches dashboard settings button size. Only editors can save. */}
+      {canSave && (
       <button
-        onClick={handleSave}
+        onClick={() => handleSave()}
         title={hasUnsavedChanges ? "Save Configuration (Unsaved Changes)" : "Save Configuration"}
+        aria-label="Save Configuration"
         className={`settings-modern-save-fab ${hasUnsavedChanges ? 'has-unsaved' : 'is-synced'}`}
       >
         <svg width="28" height="28" viewBox="0 0 24 24" fill={hasUnsavedChanges ? 'white' : '#000'}>
           <path d="M17 3H5c-1.11 0-2 .9-2 2v14c0 1.1.89 2 2 2h14c1.1 0 2-.9 2-2V7l-4-4zm-5 16c-1.66 0-3-1.34-3-3s1.34-3 3-3 3 1.34 3 3-1.34 3-3 3zm3-10H5V5h10v4z"/>
         </svg>
       </button>
+      )}
 
       {/* Mobile Dropdown Navigation */}
       <div className="settings-modern-mobile-nav">
@@ -1873,23 +2417,7 @@ const SettingsPage = () => {
           onChange={(e) => setActiveTab(e.target.value)}
           className="mobile-tab-selector settings-modern-mobile-select"
         >
-          {TABS.filter(tab => {
-            // Editors (anywhere) see all tabs
-            if (isEditorAnywhere) {
-              return true;
-            }
-
-            // Moderators (on any dashboard) can only see Users and Access tab
-            const isModeratorAnywhere = role === 'moderator' ||
-              (dashboardAccess && Object.values(dashboardAccess).some(r => r === 'moderator' || r === 'editor'));
-
-            if (isModeratorAnywhere && !isEditorAnywhere) {
-              return tab.id === 'users';
-            }
-
-            // Viewers/controllers see no settings tabs
-            return false;
-          }).map(tab => (
+          {visibleTabs.map(tab => (
             <option key={tab.id} value={tab.id}>
               {tab.label}
             </option>
@@ -1901,23 +2429,7 @@ const SettingsPage = () => {
       <div className="settings-modern-layout">
         {/* Vertical Tab Navigation - Desktop Only */}
         <div className="tabs-container desktop-tabs settings-modern-tabs">
-          {TABS.filter(tab => {
-            // Editors (anywhere) see all tabs
-            if (isEditorAnywhere) {
-              return true;
-            }
-
-            // Moderators (on any dashboard) can only see Users and Access tab
-            const isModeratorAnywhere = role === 'moderator' ||
-              (dashboardAccess && Object.values(dashboardAccess).some(r => r === 'moderator' || r === 'editor'));
-
-            if (isModeratorAnywhere && !isEditorAnywhere) {
-              return tab.id === 'users';
-            }
-
-            // Viewers/controllers see no settings tabs
-            return false;
-          }).map(tab => (
+          {visibleTabs.map(tab => (
             <button
               key={tab.id}
               className={`btn tab-btn settings-modern-tab-btn ${activeTab === tab.id ? 'active' : ''}`}
@@ -1931,16 +2443,30 @@ const SettingsPage = () => {
         {/* Tab Content - Scrollable */}
         <div className="settings-modern-content">
 
+      {!canViewActiveTab && (
+        <div className="card">
+          <div className="settings-section">
+            <h3>You don't have permission</h3>
+            <p style={{ color: '#888', fontSize: '14px' }}>
+              Your role does not allow access to this part of the settings.
+              {visibleTabs.length > 0 ? ' Choose one of the available tabs.' : ' Ask an editor for access.'}
+            </p>
+          </div>
+        </div>
+      )}
+
       {/* Network / Output Tab */}
-      {activeTab === 'network' && (
+      {canViewActiveTab && activeTab === 'network' && (
       <div className="card">
         <div className="settings-section">
-          <h3 
-            onClick={() => toggleSection('network')} 
-            style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
-          >
-            <span style={{ transition: 'transform 0.2s', transform: collapsedSections.network ? 'rotate(-90deg)' : 'rotate(0deg)' }}>▼</span>
-            Network / DMX Output
+          <h3 style={{ display: 'flex', alignItems: 'center' }}>
+            <span
+              {...collapseToggleProps(!collapsedSections.network, () => toggleSection('network'))}
+              style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', flex: 1 }}
+            >
+              <span aria-hidden="true" style={{ transition: 'transform 0.2s', transform: collapsedSections.network ? 'rotate(-90deg)' : 'rotate(0deg)' }}>▼</span>
+              Network / DMX Output
+            </span>
           </h3>
 
           {!collapsedSections.network && (
@@ -1960,12 +2486,11 @@ const SettingsPage = () => {
             <>
               <div className="form-group">
                 <label>Priority</label>
-                <input
-                  type="number"
-                  min="0"
-                  max="200"
+                <NumberField
+                  min={0}
+                  max={200}
                   value={config.network.sacn.priority}
-                  onChange={(e) => updateConfig('network.sacn.priority', parseInt(e.target.value))}
+                  onCommit={(value) => updateConfig('network.sacn.priority', value)}
                 />
                 <small>Default: 100</small>
               </div>
@@ -2044,14 +2569,13 @@ const SettingsPage = () => {
 
           <div className="form-group">
             <label>Output FPS</label>
-            <input
-              type="number"
-              min="10"
-              max="60"
+            <NumberField
+              min={1}
+              max={44}
               value={config.network.outputFps}
-              onChange={(e) => updateConfig('network.outputFps', parseInt(e.target.value))}
+              onCommit={(value) => updateConfig('network.outputFps', value)}
             />
-            <small>Recommended: 30-40</small>
+            <small>Recommended: 30-40 (1-44; DMX cannot refresh faster than 44 Hz)</small>
           </div>
 
           <div style={{ marginTop: '20px' }}>
@@ -2074,7 +2598,7 @@ const SettingsPage = () => {
       )}
 
       {/* Users and Access Tab */}
-      {activeTab === 'users' && (
+      {canViewActiveTab && activeTab === 'users' && (
       <div className="card">
         {/* Dashboard Selector */}
         <div className="settings-section" style={{ marginBottom: '24px' }}>
@@ -2159,7 +2683,7 @@ const SettingsPage = () => {
                   </thead>
                   <tbody>
                     {config.clients.map((client) => {
-                      const shortId = client.id.substring(0, 6).toUpperCase();
+                      const shortId = (client.shortId || client.id.substring(0, 6).toUpperCase());
                       const isActive = activeClients.some(ac => ac.id === client.id);
                       const lastSeenDate = client.lastSeen ? new Date(client.lastSeen).toLocaleDateString() : 'Never';
                       const lastSeenTime = client.lastSeen ? new Date(client.lastSeen).toLocaleTimeString() : '';
@@ -2184,21 +2708,11 @@ const SettingsPage = () => {
                                     flexShrink: 0
                                   }}
                                 />
-                                <input
-                                  type="text"
-                                  value={client.nickname || ''}
+                                <ClientNicknameInput
+                                  nickname={client.nickname}
                                   placeholder={shortId}
-                                  onChange={(e) => {
-                                    const newNickname = e.target.value;
-                                    fetch(`/api/clients/${client.id}/nickname`, {
-                                      method: 'POST',
-                                      headers: { 'Content-Type': 'application/json' },
-                                      body: JSON.stringify({ nickname: newNickname })
-                                    })
-                                      .then(res => res.json())
-                                      .then(() => fetchConfig())
-                                      .catch(err => console.error('Failed to update nickname:', err));
-                                  }}
+                                  aria-label={`Nickname for client ${shortId}`}
+                                  onCommit={(nickname) => saveClientNickname(client.id, nickname)}
                                   style={{
                                     padding: '4px 8px',
                                     fontSize: '12px',
@@ -2254,13 +2768,7 @@ const SettingsPage = () => {
                                     <div style={{ display: 'flex', gap: '4px' }}>
                                       <button
                                         onClick={() => {
-                                          fetch(`/api/dashboards/${layout.id}/clients/${client.id}/approve`, {
-                                            method: 'POST'
-                                          })
-                                            .then(res => res.json())
-                                            .then(() => {
-                                              fetchConfig();
-                                            });
+                                          runClientAction('Failed to approve access request', `/api/dashboards/${layout.id}/clients/${client.id}/approve`, { method: 'POST' });
                                         }}
                                         style={{
                                           padding: '4px 8px',
@@ -2277,13 +2785,7 @@ const SettingsPage = () => {
                                       </button>
                                       <button
                                         onClick={() => {
-                                          fetch(`/api/dashboards/${layout.id}/clients/${client.id}/deny`, {
-                                            method: 'POST'
-                                          })
-                                            .then(res => res.json())
-                                            .then(() => {
-                                              fetchConfig();
-                                            });
+                                          runClientAction('Failed to deny access request', `/api/dashboards/${layout.id}/clients/${client.id}/deny`, { method: 'POST' });
                                         }}
                                         style={{
                                           padding: '4px 8px',
@@ -2306,37 +2808,7 @@ const SettingsPage = () => {
                                   value={dashboardRole}
                                   disabled={disableRoleEdit}
                                   title={roleEditTitle}
-                                  onChange={(e) => {
-                                    const newRole = e.target.value;
-
-                                    // If setting to Editor, apply to ALL dashboards
-                                    if (newRole === 'editor') {
-                                      if (window.confirm(`Making this user an Editor will grant them Editor access to ALL dashboards. Continue?`)) {
-                                        // Update all dashboards
-                                        const updatePromises = config.showLayouts.map(layout =>
-                                          fetch(`/api/dashboards/${layout.id}/clients/${client.id}/role`, {
-                                            method: 'POST',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ role: 'editor' })
-                                          })
-                                        );
-
-                                        Promise.all(updatePromises)
-                                          .then(() => fetchConfig())
-                                          .catch(err => console.error('Failed to update roles:', err));
-                                      }
-                                    } else {
-                                      // Normal per-dashboard role update
-                                      fetch(`/api/dashboards/${layout.id}/clients/${client.id}/role`, {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ role: newRole })
-                                      })
-                                        .then(res => res.json())
-                                        .then(() => fetchConfig())
-                                        .catch(err => console.error('Failed to update role:', err));
-                                    }
-                                  }}
+                                  onChange={(e) => changeDashboardRole(layout.id, client.id, e.target.value)}
                                   style={{
                                     padding: '6px 8px',
                                     fontSize: '11px',
@@ -2371,12 +2843,7 @@ const SettingsPage = () => {
                                   return;
                                 }
                                 if (window.confirm(`Are you sure you want to remove client "${client.nickname || shortId}"? This will delete them from all dashboards.`)) {
-                                  fetch(`/api/clients/${client.id}`, {
-                                    method: 'DELETE'
-                                  })
-                                    .then(res => res.json())
-                                    .then(() => fetchConfig())
-                                    .catch(err => console.error('Failed to remove client:', err));
+                                  runClientAction('Failed to remove client', `/api/clients/${client.id}`, { method: 'DELETE' });
                                 }
                               }}
                               style={{
@@ -2408,24 +2875,25 @@ const SettingsPage = () => {
         {/* Conditional rendering based on selection */}
         {selectedDashboard !== 'global' && (
           <div className="settings-section">
-            <h3
-              onClick={() => toggleSection('server')}
-              style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
-            >
-              <span style={{ transition: 'transform 0.2s', transform: collapsedSections.server ? 'rotate(-90deg)' : 'rotate(0deg)' }}>▼</span>
-              Network Access QR Codes
+            <h3 style={{ display: 'flex', alignItems: 'center' }}>
+              <span
+                {...collapseToggleProps(!collapsedSections.server, () => toggleSection('server'))}
+                style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', flex: 1 }}
+              >
+                <span aria-hidden="true" style={{ transition: 'transform 0.2s', transform: collapsedSections.server ? 'rotate(-90deg)' : 'rotate(0deg)' }}>▼</span>
+                Network Access QR Codes
+              </span>
             </h3>
 
           {!collapsedSections.server && (
             <>
               <div className="form-group">
             <label>Server Port</label>
-            <input
-              type="number"
-              min="1"
-              max="65535"
-              value={config.server?.port || 3001}
-              onChange={(e) => updateConfig('server.port', parseInt(e.target.value))}
+            <NumberField
+              min={1}
+              max={65535}
+              value={getServerPort()}
+              onCommit={(value) => updateConfig('server.port', value)}
               disabled={role === 'moderator'}
               style={{ opacity: role === 'moderator' ? 0.6 : 1, cursor: role === 'moderator' ? 'not-allowed' : 'text' }}
             />
@@ -2514,12 +2982,14 @@ const SettingsPage = () => {
         {/* Client Access Control - Hidden for moderators */}
         {selectedDashboard !== 'global' && role === 'editor' && (
         <div className="settings-section">
-          <h3
-            onClick={() => toggleSection('webServer')}
-            style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px' }}
-          >
-            <span style={{ transition: 'transform 0.2s', transform: collapsedSections.webServer ? 'rotate(-90deg)' : 'rotate(0deg)' }}>▼</span>
-            Client Access Control
+          <h3 style={{ display: 'flex', alignItems: 'center' }}>
+            <span
+              {...collapseToggleProps(!collapsedSections.webServer, () => toggleSection('webServer'))}
+              style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '8px', flex: 1 }}
+            >
+              <span aria-hidden="true" style={{ transition: 'transform 0.2s', transform: collapsedSections.webServer ? 'rotate(-90deg)' : 'rotate(0deg)' }}>▼</span>
+              Client Access Control
+            </span>
           </h3>
 
           {!collapsedSections.webServer && (
@@ -2558,7 +3028,7 @@ const SettingsPage = () => {
                         client.lastIp === '127.0.0.1' ||
                         client.lastIp === '::1' ||
                         client.lastIp === '::ffff:127.0.0.1';
-                      const shortId = client.id.substring(0, 6).toUpperCase();
+                      const shortId = (client.shortId || client.id.substring(0, 6).toUpperCase());
                       const selectedLayout = selectedDashboard !== 'global'
                         ? config.showLayouts?.find(layout => layout.id === selectedDashboard)
                         : null;
@@ -2622,25 +3092,10 @@ const SettingsPage = () => {
                             </div>
 
                             {/* Nickname input */}
-                            <input
-                              type="text"
-                              value={client.nickname || ''}
-                              onChange={(e) => {
-                                const newConfig = { ...config };
-                                const clientEntry = newConfig.clients.find(c => c.id === client.id);
-                                if (clientEntry) {
-                                  clientEntry.nickname = e.target.value;
-                                  setConfig(newConfig);
-                                }
-                              }}
-                              onBlur={() => {
-                                // Save to server when done editing
-                                fetch(`/api/clients/${client.id}/nickname`, {
-                                  method: 'POST',
-                                  headers: { 'Content-Type': 'application/json' },
-                                  body: JSON.stringify({ nickname: client.nickname || '' })
-                                });
-                              }}
+                            <ClientNicknameInput
+                              nickname={client.nickname}
+                              aria-label={`Nickname for client ${shortId}`}
+                              onCommit={(nickname) => saveClientNickname(client.id, nickname)}
                               placeholder="Add nickname..."
                               style={{
                                 marginTop: '8px',
@@ -2662,13 +3117,7 @@ const SettingsPage = () => {
                                 <button
                                   className="btn btn-primary"
                                   onClick={() => {
-                                    fetch(`/api/clients/${client.id}/approve`, {
-                                      method: 'POST'
-                                    })
-                                      .then(res => res.json())
-                                      .then(() => {
-                                        fetchConfig();
-                                      });
+                                    runClientAction('Failed to approve access request', `/api/clients/${client.id}/approve`, { method: 'POST' });
                                   }}
                                   style={{
                                     padding: '6px 12px',
@@ -2682,13 +3131,7 @@ const SettingsPage = () => {
                                 <button
                                   className="btn btn-danger"
                                   onClick={() => {
-                                    fetch(`/api/clients/${client.id}/deny`, {
-                                      method: 'POST'
-                                    })
-                                      .then(res => res.json())
-                                      .then(() => {
-                                        fetchConfig();
-                                      });
+                                    runClientAction('Failed to deny access request', `/api/clients/${client.id}/deny`, { method: 'POST' });
                                   }}
                                   style={{
                                     padding: '6px 12px',
@@ -2711,15 +3154,14 @@ const SettingsPage = () => {
                                     : (role === 'moderator' && client.role === 'editor' ? 'Moderators cannot edit editor roles.' : undefined)
                                 }
                                 onChange={(e) => {
-                                  fetch(`/api/clients/${client.id}/role`, {
-                                    method: 'POST',
-                                    headers: { 'Content-Type': 'application/json' },
-                                    body: JSON.stringify({ role: e.target.value })
-                                  })
-                                    .then(res => res.json())
-                                    .then(() => {
-                                      fetchConfig();
-                                    });
+                                  const newRole = e.target.value;
+                                  if (selectedLayout) {
+                                    // This list is shown for one dashboard and displays the role
+                                    // for that dashboard, so change that dashboard's role.
+                                    changeDashboardRole(selectedLayout.id, client.id, newRole);
+                                  } else {
+                                    runClientAction('Failed to update role', `/api/clients/${client.id}/role`, jsonPost({ role: newRole }));
+                                  }
                                 }}
                                 disabled={isLocalServer || (role === 'moderator' && client.role === 'editor')}
                                 style={{
@@ -2752,13 +3194,7 @@ const SettingsPage = () => {
                                   return;
                                 }
                                 if (window.confirm(`Remove client ${shortId}?`)) {
-                                  fetch(`/api/clients/${client.id}`, {
-                                    method: 'DELETE'
-                                  })
-                                    .then(res => res.json())
-                                    .then(() => {
-                                      fetchConfig();
-                                    });
+                                  runClientAction('Failed to remove client', `/api/clients/${client.id}`, { method: 'DELETE' });
                                 }
                               }}
                               style={{ padding: '6px 8px', fontSize: '12px' }}
@@ -2782,7 +3218,7 @@ const SettingsPage = () => {
       )}
 
       {/* Fixture Profiles Tab */}
-      {activeTab === 'profiles' && (
+      {canViewActiveTab && activeTab === 'profiles' && (
       <div className="card settings-fixture-profiles-modern">
         <div className="settings-section">
           <h3>Fixture Profiles</h3>
@@ -2835,7 +3271,7 @@ const SettingsPage = () => {
                 <div className="settings-modern-editor-header" style={{ marginBottom: isCollapsed ? '8px' : 0 }}>
                   <div className="settings-modern-drag-handle" title="Drag to reorder">⋮⋮</div>
                   <span
-                    onClick={() => setCollapsedProfiles(prev => ({ ...prev, [profile.id]: !prev[profile.id] }))}
+                    {...collapseToggleProps(!isCollapsed, () => setCollapsedProfiles(prev => ({ ...prev, [profile.id]: !prev[profile.id] })), `${isCollapsed ? 'Expand' : 'Collapse'} profile ${profile.name}`)}
                     className="settings-modern-collapse-toggle"
                     style={{ transform: isCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' }}
                   >▼</span>
@@ -2892,9 +3328,12 @@ const SettingsPage = () => {
                         }}
                         draggable="true"
                         onDragStart={(e) => {
+                          // Don't let the surrounding profile card treat this as a profile drag
+                          e.stopPropagation();
                           e.dataTransfer.setData('text/plain', idx);
-                          setDraggingControlIndex(idx);
+                          draggingControlRef.current = { profileIndex, controlIndex: idx };
                         }}
+                        onDragEnd={() => { draggingControlRef.current = null; }}
                         onDragOver={(e) => {
                           e.preventDefault();
                           e.currentTarget.style.borderColor = '#4a90e2';
@@ -2905,17 +3344,15 @@ const SettingsPage = () => {
                         onDrop={(e) => {
                           e.preventDefault();
                           e.currentTarget.style.borderColor = '#3a5f93';
-                          const fromIndex = parseInt(e.dataTransfer.getData('text/plain'));
-                          if (fromIndex !== idx && !isNaN(fromIndex)) {
-                            const newConfig = { ...config };
-                            const controls = [...newConfig.fixtureProfiles[profileIndex].controls];
-                            const [movedControl] = controls.splice(fromIndex, 1);
-                            controls.splice(idx, 0, movedControl);
-                            newConfig.fixtureProfiles[profileIndex].controls = controls;
-                            setConfig(newConfig);
-                            setHasUnsavedChanges(true);
+                          const dragging = draggingControlRef.current;
+                          draggingControlRef.current = null;
+                          // Only handle control-block drags that started in this same profile
+                          if (!dragging || dragging.profileIndex !== profileIndex) return;
+                          e.stopPropagation();
+                          if (dragging.controlIndex !== idx) {
+                            // Also recalculates component offsets
+                            reorderControlBlock(profileIndex, dragging.controlIndex, idx);
                           }
-                          setDraggingControlIndex(null);
                         }}
                       >
                         {/* Main Row */}
@@ -3329,7 +3766,7 @@ const SettingsPage = () => {
       )}
 
       {/* Patching Tab */}
-      {activeTab === 'patching' && (
+      {canViewActiveTab && activeTab === 'patching' && (
       <div className="card settings-patching-modern">
         <div className="settings-section">
           <h3>Fixture Patching</h3>
@@ -3384,8 +3821,7 @@ const SettingsPage = () => {
             </div>
           </div>
 
-          {filteredFixtures.map((fixture, index) => {
-            const originalIndex = config.fixtures.findIndex(f => f.id === fixture.id);
+          {filteredFixtures.map((fixture) => {
                 const profile = config.fixtureProfiles?.find(p => p.id === fixture.profileId);
                 const isCollapsed = collapsedFixtures[fixture.id];
 
@@ -3397,6 +3833,10 @@ const SettingsPage = () => {
                   channelCount = profile.channels.length;
                 }
                 const endAddress = fixture.startAddress + channelCount - 1;
+                // Footprint check uses the same channel count as the patch viewer / server output
+                const footprintChannels = getProfileChannelCount(profile);
+                const footprintOverflows = Number.isFinite(fixture.startAddress) &&
+                  (fixture.startAddress < 1 || fixture.startAddress + footprintChannels - 1 > 512);
                 const addressSummary = config.network.protocol === 'artnet'
                   ? `Net${fixture.artnetNet || 0}:Sub${fixture.artnetSubnet || 0}:U${fixture.artnetUniverse || 0}`
                   : `U${fixture.universe}`;
@@ -3408,35 +3848,35 @@ const SettingsPage = () => {
                     className="fixture-editor settings-modern-editor-card settings-patch-fixture-card"
                     style={{ position: 'relative', padding: isCollapsed ? '12px' : '16px' }}
                     draggable
-                    onDragStart={(e) => handleFixtureDragStart(e, index)}
-                    onDragOver={(e) => handleFixtureDragOver(e, index)}
-                    onDrop={(e) => handleFixtureDrop(e, index)}
+                    onDragStart={(e) => handleFixtureDragStart(e, fixture.id)}
+                    onDragOver={(e) => handleFixtureDragOver(e, fixture.id)}
+                    onDrop={(e) => handleFixtureDrop(e, fixture.id)}
                   >
                     {/* Header row - always visible */}
                     <div>
                       <div className="settings-modern-editor-header" style={{ marginBottom: isCollapsed ? '8px' : 0 }}>
                         <div className="settings-modern-drag-handle" title="Drag to reorder">⋮⋮</div>
                         <span
-                          onClick={() => setCollapsedFixtures(prev => ({ ...prev, [fixture.id]: !prev[fixture.id] }))}
+                          {...collapseToggleProps(!isCollapsed, () => setCollapsedFixtures(prev => ({ ...prev, [fixture.id]: !prev[fixture.id] })), `${isCollapsed ? 'Expand' : 'Collapse'} fixture ${fixture.name}`)}
                           className="settings-modern-collapse-toggle"
                           style={{ transform: isCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' }}
                         >▼</span>
                         <input
                           type="text"
                           value={fixture.name}
-                          onChange={(e) => updateFixture(originalIndex, 'name', e.target.value)}
+                          onChange={(e) => updateFixture(fixture.id, 'name', e.target.value)}
                           onClick={(e) => e.stopPropagation()}
                           className="settings-modern-editor-name-input"
                         />
                         <button
                           className="btn btn-secondary btn-small"
-                          onClick={() => openDuplicateModal(originalIndex)}
+                          onClick={() => openDuplicateModal(fixture.id)}
                           style={{ padding: '6px 10px', fontSize: '14px' }}
                           title="Duplicate Fixture"
                         >⧉</button>
                         <button
                           className="btn btn-danger btn-small"
-                          onClick={() => removeFixture(originalIndex)}
+                          onClick={() => removeFixture(fixture.id)}
                           style={{ padding: '8px 12px', fontSize: '18px', lineHeight: 1 }}
                           title="Delete"
                         >×</button>
@@ -3455,7 +3895,7 @@ const SettingsPage = () => {
                         <label>Profile</label>
                         <select
                           value={fixture.profileId || ''}
-                          onChange={(e) => updateFixture(originalIndex, 'profileId', e.target.value)}
+                          onChange={(e) => updateFixture(fixture.id, 'profileId', e.target.value)}
                         >
                           {(config.fixtureProfiles || []).map(p => (
                             <option key={p.id} value={p.id}>{p.name}</option>
@@ -3479,12 +3919,12 @@ const SettingsPage = () => {
                           defaultValue={fixture.tags?.[0] || ''}
                           onBlur={(e) => {
                             const purpose = e.target.value.trim();
-                            updateFixture(originalIndex, 'tags', purpose ? [purpose] : []);
+                            updateFixture(fixture.id, 'tags', purpose ? [purpose] : []);
                           }}
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
                               const purpose = e.target.value.trim();
-                              updateFixture(originalIndex, 'tags', purpose ? [purpose] : []);
+                              updateFixture(fixture.id, 'tags', purpose ? [purpose] : []);
                               e.target.blur();
                             }
                           }}
@@ -3496,20 +3936,15 @@ const SettingsPage = () => {
 
                     {/* Color Mode Dropdown (for RGB fixtures) */}
                     {(() => {
-                      const profile = config.fixtureProfiles?.find(p => p.id === fixture.profileId);
-                      const hasRed = profile?.channels?.some(ch => ch.name === 'red');
-                      const hasGreen = profile?.channels?.some(ch => ch.name === 'green');
-                      const hasBlue = profile?.channels?.some(ch => ch.name === 'blue');
-                      const isRGB = hasRed && hasGreen && hasBlue;
-
-                      if (!isRGB) return null;
+                      // Control-block profiles (RGB / RGBW) and legacy channel profiles
+                      if (!profileHasRgb(profile)) return null;
 
                       return (
                         <div className="form-group" style={{ marginBottom: '12px' }}>
                           <label>Color Mode</label>
                           <select
                             value={fixture.colorMode || 'rgb'}
-                            onChange={(e) => updateFixture(originalIndex, 'colorMode', e.target.value)}
+                            onChange={(e) => updateFixture(fixture.id, 'colorMode', e.target.value)}
                           >
                             <option value="rgb">RGB (Red/Green/Blue channels)</option>
                             <option value="hsv">HSV (Hue/Saturation/Brightness)</option>
@@ -3581,70 +4016,69 @@ const SettingsPage = () => {
                         <>
                           <div className="form-group" style={{ width: '80px', marginBottom: 0 }}>
                             <label>Net</label>
-                            <input
-                              type="number"
-                              min="0"
-                              max="127"
+                            <NumberField
+                              min={0}
+                              max={127}
                               value={fixture.artnetNet || 0}
-                              onChange={(e) => updateFixture(originalIndex, 'artnetNet', parseInt(e.target.value))}
+                              onCommit={(value) => updateFixture(fixture.id, 'artnetNet', value)}
                             />
                           </div>
                           <div className="form-group" style={{ width: '80px', marginBottom: 0 }}>
                             <label>Subnet</label>
-                            <input
-                              type="number"
-                              min="0"
-                              max="15"
+                            <NumberField
+                              min={0}
+                              max={15}
                               value={fixture.artnetSubnet || 0}
-                              onChange={(e) => updateFixture(originalIndex, 'artnetSubnet', parseInt(e.target.value))}
+                              onCommit={(value) => updateFixture(fixture.id, 'artnetSubnet', value)}
                             />
                           </div>
                           <div className="form-group" style={{ width: '80px', marginBottom: 0 }}>
                             <label>Universe</label>
-                            <input
-                              type="number"
-                              min="0"
-                              max="15"
+                            <NumberField
+                              min={0}
+                              max={15}
                               value={fixture.artnetUniverse || 0}
-                              onChange={(e) => updateFixture(originalIndex, 'artnetUniverse', parseInt(e.target.value))}
+                              onCommit={(value) => updateFixture(fixture.id, 'artnetUniverse', value)}
                             />
                           </div>
                         </>
                       ) : (
                         <div className="form-group" style={{ width: '100px', marginBottom: 0 }}>
                           <label>Universe</label>
-                          <input
-                            type="number"
-                            min="1"
-                            max="63999"
+                          <NumberField
+                            min={1}
+                            max={63999}
                             value={fixture.universe}
-                            onChange={(e) => updateFixture(originalIndex, 'universe', parseInt(e.target.value))}
+                            onCommit={(value) => updateFixture(fixture.id, 'universe', value)}
                           />
                         </div>
                       )}
                       <div className="form-group" style={{ width: '120px', marginBottom: 0 }}>
                         <label>Start Address</label>
-                        <input
-                          type="number"
-                          min="1"
-                          max="512"
+                        <NumberField
+                          min={1}
+                          max={512}
                           value={fixture.startAddress}
-                          onChange={(e) => updateFixture(originalIndex, 'startAddress', parseInt(e.target.value))}
+                          onCommit={(value) => updateFixture(fixture.id, 'startAddress', value)}
+                          style={footprintOverflows ? { borderColor: '#e24a4a' } : undefined}
+                          aria-invalid={footprintOverflows || undefined}
                         />
                       </div>
                     </div>
+                    {footprintOverflows && (
+                      <div role="alert" style={{ color: '#ff8a8a', fontSize: '12px', marginTop: '-4px', marginBottom: '12px' }}>
+                        This fixture uses {footprintChannels} channels, so from address {fixture.startAddress} it would end at {fixture.startAddress + footprintChannels - 1}, past channel 512.
+                        The highest valid start address is {Math.max(1, 512 - footprintChannels + 1)}.
+                      </div>
+                    )}
 
                     {profile && (
                       <div style={{ color: '#888', fontSize: '12px', marginBottom: '12px' }}>
                         Channels: {profile.controls ? (
                           // Control Blocks format
                           profile.controls.flatMap(control =>
-                            (control.components || []).map(comp => {
-                              const offset = profile.controls
-                                .slice(0, profile.controls.indexOf(control))
-                                .reduce((sum, c) => sum + (c?.channelCount || 0), 0) + comp.offset;
-                              return `${comp.name}: ${fixture.startAddress + offset}`;
-                            })
+                            // comp.offset is already absolute within the profile (same as server/dmxEngine.js)
+                            (control?.components || []).map(comp => `${comp.name}: ${fixture.startAddress + comp.offset}`)
                           ).join(', ')
                         ) : profile.channels ? (
                           // Legacy channels format
@@ -3664,513 +4098,18 @@ const SettingsPage = () => {
               </button>
 
               {/* Patch Viewer */}
-              <div style={{ marginTop: '24px', borderTop: '1px solid #333', paddingTop: '16px' }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '12px' }}>
-                  <h4 style={{ margin: 0 }}>Patch Viewer</h4>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-                    <label style={{ fontSize: '12px', color: '#888' }}>Universe:</label>
-                    <select
-                      value={patchViewerUniverse}
-                      onChange={(e) => setPatchViewerUniverse(parseInt(e.target.value))}
-                      style={{ padding: '4px 8px', fontSize: '12px' }}
-                    >
-                      {/* Always show universes 1-10, plus any that have fixtures */}
-                      {[...new Set([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, ...config.fixtures.map(f => f.universe)])].sort((a, b) => a - b).map(u => (
-                        <option key={u} value={u}>Universe {u}</option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-                
-                {/* 512 channel grid - 16 columns x 32 rows */}
-                <div className="patch-viewer-grid" style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(16, 1fr)',
-                  gap: '3px',
-                  background: '#222',
-                  padding: '4px',
-                  borderRadius: '6px',
-                  fontSize: '11px'
-                }}>
-                  {Array.from({ length: 512 }, (_, i) => {
-                    const channel = i + 1;
-                    const fixturesAtChannel = config.fixtures
-                      .filter(f => f.universe === patchViewerUniverse)
-                      .filter(f => {
-                        const profile = config.fixtureProfiles?.find(p => p.id === f.profileId);
-                        const channelCount = getProfileChannelCount(profile);
-                        return channel >= f.startAddress && channel < f.startAddress + channelCount;
-                      });
-                    
-                    const hasOverlap = fixturesAtChannel.length > 1;
-                    const fixture = fixturesAtChannel[0];
-                    const profile = fixture ? config.fixtureProfiles?.find(p => p.id === fixture.profileId) : null;
-                    const channelOffset = fixture ? channel - fixture.startAddress : 0;
-                    const channelName = getProfileChannelName(profile, channelOffset);
-                    
-                    // Get DMX value for this channel
-                    const universeData = dmxData[patchViewerUniverse] || [];
-                    const dmxValue = universeData[channel - 1] || 0;
-                    const channelCount = getProfileChannelCount(profile);
-                    
-                    // Determine border for fixture grouping
-                    const isFirstChannel = fixture && channel === fixture.startAddress;
-                    const isLastChannel = fixture && channel === fixture.startAddress + channelCount - 1;
-                    
-                    // Generate a color based on fixture id
-                    const getFixtureColor = (f) => {
-                      if (!f) return '#333';
-                      const hash = f.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-                      const hue = hash % 360;
-                      return `hsl(${hue}, 50%, 35%)`;
-                    };
-                    
-                    const borderStyle = {};
-                    if (fixture && !hasOverlap) {
-                      if (isFirstChannel) borderStyle.borderLeft = '2px solid rgba(255,255,255,0.8)';
-                      if (isLastChannel) borderStyle.borderRight = '2px solid rgba(255,255,255,0.8)';
-                      // Top border for first row of fixture (16 columns)
-                      if (channel <= fixture.startAddress + 15 && channel >= fixture.startAddress) {
-                        borderStyle.borderTop = '2px solid rgba(255,255,255,0.8)';
-                      }
-                      // Bottom border for last row of fixture (16 columns)
-                      const lastRowStart = fixture.startAddress + channelCount - ((channelCount - 1) % 16) - 1;
-                      if (channel >= fixture.startAddress + channelCount - 16 || channel > lastRowStart) {
-                        borderStyle.borderBottom = '2px solid rgba(255,255,255,0.8)';
-                      }
-                    }
-                    
-                    // Calculate intensity overlay for DMX value
-                    const intensityOpacity = dmxValue / 255 * 0.6;
-                    
-                    return (
-                      <div
-                        key={channel}
-                        style={{
-                          background: hasOverlap ? '#b86800' : (fixture ? getFixtureColor(fixture) : '#1a1a2e'),
-                          padding: '4px 2px',
-                          textAlign: 'center',
-                          color: fixture ? '#fff' : '#555',
-                          cursor: fixture ? 'grab' : 'default',
-                          minHeight: '48px',
-                          display: 'flex',
-                          flexDirection: 'column',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          position: 'relative',
-                          borderRadius: '3px',
-                          ...borderStyle
-                        }}
-                        title={fixture ? `${fixture.name}\n${channelName} (Ch ${channel})\nValue: ${dmxValue}\nDrag to move` : `Ch ${channel} - Value: ${dmxValue}`}
-                        draggable={!!fixture}
-                        onDragStart={(e) => {
-                          if (fixture) {
-                            setDraggingFixture(fixture.id);
-                            e.dataTransfer.setData('fixtureId', fixture.id);
-                            e.dataTransfer.effectAllowed = 'move';
-                          }
-                        }}
-                        onDragEnd={() => setDraggingFixture(null)}
-                        onDragOver={(e) => {
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = 'move';
-                        }}
-                        onDrop={(e) => {
-                          e.preventDefault();
-                          const fixtureId = e.dataTransfer.getData('fixtureId');
-                          if (fixtureId) {
-                            const fixtureIndex = config.fixtures.findIndex(f => f.id === fixtureId);
-                            if (fixtureIndex !== -1) {
-                              updateFixture(fixtureIndex, 'startAddress', channel);
-                            }
-                          }
-                          setDraggingFixture(null);
-                        }}
-                      >
-                        {/* DMX value intensity overlay */}
-                        <div style={{
-                          position: 'absolute',
-                          inset: 0,
-                          background: `rgba(74, 226, 74, ${intensityOpacity})`,
-                          pointerEvents: 'none'
-                        }} />
-                        <span style={{ fontSize: '9px', opacity: 0.7, position: 'relative', zIndex: 1 }}>{channel}</span>
-                        <span style={{ fontSize: '11px', fontWeight: dmxValue > 0 ? 'bold' : 'normal', position: 'relative', zIndex: 1 }}>{dmxValue}</span>
-                      </div>
-                    );
-                  })}
-                </div>
-                
-                {/* Legend */}
-                <div style={{ marginTop: '12px', display: 'flex', gap: '16px', flexWrap: 'wrap', fontSize: '12px' }}>
-                  {config.fixtures
-                    .filter(f => f.universe === patchViewerUniverse)
-                    .map(fixture => {
-                      const profile = config.fixtureProfiles?.find(p => p.id === fixture.profileId);
-                      const channelCount = getProfileChannelCount(profile);
-                      const hash = fixture.id.split('').reduce((a, c) => a + c.charCodeAt(0), 0);
-                      const hue = hash % 360;
-                      return (
-                        <div key={fixture.id} style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                          <div style={{ width: '12px', height: '12px', background: `hsl(${hue}, 50%, 35%)`, borderRadius: '2px', border: '1px solid rgba(255,255,255,0.5)' }} />
-                          <span>{fixture.name} ({fixture.startAddress}-{fixture.startAddress + channelCount - 1})</span>
-                        </div>
-                      );
-                    })}
-                  {config.fixtures.filter(f => f.universe === patchViewerUniverse).length === 0 && (
-                    <span style={{ color: '#666', fontStyle: 'italic' }}>No fixtures patched in this universe</span>
-                  )}
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-                    <div style={{ width: '12px', height: '12px', background: '#b86800', borderRadius: '2px' }} />
-                    <span style={{ color: '#b86800' }}>Overlap</span>
-                  </div>
-                </div>
-              </div>
-        </div>
-      </div>
-      )}
-
-      {/* Looks Tab */}
-      {activeTab === 'looks' && (
-      <div className="card">
-        <div className="settings-section">
-          <h3>Look Editor</h3>
-          <p style={{ color: '#888', fontSize: '14px', marginBottom: '20px' }}>
-            Create and manage lighting looks (presets). Each look stores target values for fixtures.
-            Use dashboard filters to organize looks, or filter by unassigned looks to find unused ones.
-            Assign looks to dashboards in the "Assign to Dashboards" section below.
-          </p>
-
-          {/* Filter Controls */}
-          <div style={{ marginBottom: '20px', padding: '16px', background: '#1a1a2e', borderRadius: '8px', border: '1px solid #333' }}>
-            <div style={{ display: 'flex', gap: '16px', flexWrap: 'wrap', alignItems: 'flex-start' }}>
-              <div className="form-group" style={{ marginBottom: 0, minWidth: "200px" }}>
-                <label style={{ marginBottom: "4px" }}>Filter by Dashboard</label>
-                <select
-                  value={lookDashboardFilter || "all"}
-                  onChange={(e) => setLookDashboardFilter(e.target.value)}
-                  style={{ width: "100%" }}
-                >
-                  <option value="all">All Dashboards</option>
-                  {config?.showLayouts?.map(layout => (
-                    <option key={layout.id} value={layout.id}>{layout.name}</option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="checkbox-group" style={{ width: '100%' }}>
-                <input
-                  type="checkbox"
-                  id="showUnassignedLooks"
-                  checked={showUnassignedLooks}
-                  onChange={(e) => setShowUnassignedLooks(e.target.checked)}
-                />
-                <label htmlFor="showUnassignedLooks" style={{ margin: 0, cursor: 'pointer' }}>
-                  Show only unassigned to any dashboard
-                </label>
-              </div>
-            </div>
-          </div>
-
-          {filteredLooks.map((look, index) => {
-            const originalLookIndex = config.looks.findIndex(l => l.id === look.id);
-                const isCollapsed = collapsedSections[look.id];
-                return (
-            <div
-              key={look.id}
-              className="look-editor"
-              style={{ position: 'relative' }}
-              draggable
-              onDragStart={(e) => handleLookDragStart(e, originalLookIndex)}
-              onDragOver={(e) => handleLookDragOver(e, originalLookIndex)}
-              onDrop={(e) => handleLookDrop(e, originalLookIndex)}
-            >
-              {/* Header row - always visible */}
-              <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: isCollapsed ? 0 : '12px' }}>
-                <div style={{ cursor: 'grab', color: '#666', fontSize: '16px', padding: '4px' }} title="Drag to reorder">⋮⋮</div>
-                <span
-                  onClick={() => setCollapsedSections(prev => ({ ...prev, [look.id]: !prev[look.id] }))}
-                  style={{ cursor: 'pointer', color: '#888', transition: 'transform 0.2s', transform: isCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' }}
-                >▼</span>
-                <input
-                  type="text"
-                  value={look.name}
-                  onChange={(e) => updateLook(originalLookIndex, 'name', e.target.value)}
-                  onClick={(e) => e.stopPropagation()}
-                  style={{
-                    flex: 1,
-                    fontWeight: '500',
-                    background: '#1a1a2e',
-                    border: '1px solid #333',
-                    borderRadius: '4px',
-                    padding: '8px 12px',
-                    color: '#f0f0f0',
-                    fontSize: '16px',
-                    minWidth: 0
-                  }}
-                />
-                <button
-                  className="btn btn-secondary btn-small"
-                  onClick={() => handleCaptureLook(look.id)}
-                  style={{
-                    padding: '0',
-                    width: '32px',
-                    height: '32px',
-                    borderRadius: '50%',
-                    background: '#dc3545',
-                    border: '2px solid #dc3545',
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    cursor: 'pointer',
-                    transition: 'all 0.2s'
-                  }}
-                  title="Record Current"
-                  onMouseEnter={(e) => {
-                    e.target.style.background = '#c82333';
-                    e.target.style.borderColor = '#c82333';
-                  }}
-                  onMouseLeave={(e) => {
-                    e.target.style.background = '#dc3545';
-                    e.target.style.borderColor = '#dc3545';
-                  }}
-                >
-                  <span style={{
-                    width: '12px',
-                    height: '12px',
-                    borderRadius: '50%',
-                    background: 'white',
-                    display: 'block'
-                  }} />
-                </button>
-                <button
-                  className="btn btn-danger btn-small"
-                  onClick={() => removeLook(originalLookIndex)}
-                  style={{ padding: '8px 12px', fontSize: '18px', lineHeight: 1 }}
-                  title="Delete"
-                >
-                  ×
-                </button>
-              </div>
-
-              {!isCollapsed && (
-              <>
-
-              {/* Dashboard Assignments */}
-              {config?.showLayouts && config.showLayouts.length > 0 && (
-                <div style={{ marginBottom: '12px', padding: '8px', background: '#252538', borderRadius: '4px', border: '1px solid #333' }}>
-                  <div style={{ fontSize: '11px', color: '#888', marginBottom: '6px', fontWeight: '600' }}>Assign to Dashboards:</div>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                    {config.showLayouts.map(dashboard => {
-                      const lookSection = dashboard.sections?.find(s => s.type === 'static' && s.staticType === 'looks');
-                      const isAssigned = lookSection?.items?.some(item => item.type === 'look' && item.id === look.id);
-
-                      return (
-                        <div key={dashboard.id} className="checkbox-group" style={{ marginBottom: 0 }}>
-                          <input
-                            type="checkbox"
-                            id={`look-${look.id}-dashboard-${dashboard.id}`}
-                            checked={isAssigned || false}
-                            onChange={(e) => {
-                              const layoutIndex = config.showLayouts.findIndex(l => l.id === dashboard.id);
-                              const sectionIndex = config.showLayouts[layoutIndex].sections.findIndex(s => s.type === 'static' && s.staticType === 'looks');
-
-                              if (e.target.checked) {
-                                // Add to looks section
-                                if (sectionIndex >= 0) {
-                                  addItemToSection(layoutIndex, sectionIndex, 'look', look.id);
-                                }
-                              } else {
-                                // Remove from ALL sections on this dashboard
-                                const newConfig = { ...config };
-                                newConfig.showLayouts[layoutIndex].sections.forEach(section => {
-                                  section.items = section.items.filter(item => !(item.type === 'look' && item.id === look.id));
-                                });
-                                setConfig(newConfig);
-                              }
-                            }}
-                          />
-                          <label
-                            htmlFor={`look-${look.id}-dashboard-${dashboard.id}`}
-                            style={{
-                              fontSize: '12px',
-                              padding: '2px 6px',
-                              borderRadius: '3px',
-                              background: isAssigned ? (dashboard.backgroundColor || '#1a1a2e') : 'transparent',
-                              border: isAssigned ? '1px solid #4a90e2' : 'none',
-                              cursor: 'pointer'
-                            }}
-                          >
-                            {dashboard.name}
-                          </label>
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )}
-
-              <div className="form-group checkbox-group">
-                <input
-                  type="checkbox"
-                  id={`showRecordBtn-${look.id}`}
-                  checked={look.showRecordButton === true}
-                  onChange={(e) => updateLook(originalLookIndex, 'showRecordButton', e.target.checked)}
-                />
-                <label htmlFor={`showRecordBtn-${look.id}`}>Show Record Button in Main UI</label>
-              </div>
-
-              <div className="form-group checkbox-group">
-                <input
-                  type="checkbox"
-                  id={`excludeFromCues-${look.id}`}
-                  checked={look.excludeFromCues === true}
-                  onChange={(e) => updateLook(originalLookIndex, 'excludeFromCues', e.target.checked)}
-                />
-                <label htmlFor={`excludeFromCues-${look.id}`}>Exclude from Cue Recording</label>
-              </div>
-
-              <div className="form-group">
-                <label>Color Theme</label>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '8px' }}>
-                  {LOOK_COLORS.map(color => (
-                    <button
-                      key={color.id}
-                      onClick={() => updateLook(originalLookIndex, 'color', color.id)}
-                      style={{
-                        width: '32px',
-                        height: '32px',
-                        borderRadius: '50%',
-                        background: color.hex,
-                        border: look.color === color.id ? '3px solid #fff' : '2px solid #555',
-                        cursor: 'pointer',
-                        transition: 'all 0.15s'
-                      }}
-                      title={color.name}
-                    />
-                  ))}
-                </div>
-              </div>
-
-              <label style={{ display: 'block', marginTop: '12px', marginBottom: '8px', fontWeight: '500' }}>
-                Target Values
-              </label>
-
-              <div className="look-targets">
-                {config.fixtures.map(fixture => {
-                  const profile = config.fixtureProfiles?.find(p => p.id === fixture.profileId);
-                  if (!profile) return null;
-
-                  const targets = look.targets?.[fixture.id] || {};
-                  const colorMode = fixture.colorMode || 'rgb';
-                  const targetChannels = [];
-                  if (profile.controls && Array.isArray(profile.controls)) {
-                    profile.controls.forEach(control => {
-                      if (control.components && Array.isArray(control.components)) {
-                        control.components.forEach(comp => {
-                          targetChannels.push({ name: comp.name, label: comp.name });
-                        });
-                      }
-                    });
-                  } else if (profile.channels) {
-                    profile.channels.forEach(channel => {
-                      targetChannels.push({ name: channel.name, label: channel.name });
-                    });
-                  }
-
-                  return (
-                    <div key={fixture.id} className="fixture-targets" style={{ marginBottom: '16px', padding: '12px', background: '#1a1a2e', borderRadius: '8px' }}>
-                      <h5 style={{ margin: '0 0 12px 0', fontSize: '14px', color: '#ccc' }}>
-                        {fixture.name}
-                        {colorMode === 'hsv' && (
-                          <span style={{ marginLeft: '8px', fontSize: '10px', color: '#888', fontWeight: 'normal' }}>(HSV Mode)</span>
-                        )}
-                      </h5>
-
-                      {colorMode === 'hsv' ? (
-                        // HSV mode: Show hue, sat, brightness sliders
-                        <>
-                          <div className="slider-group" style={{ marginBottom: '8px' }}>
-                            <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
-                              <span>Hue</span>
-                              <span>{targets.hue || 0}°</span>
-                            </label>
-                            <input
-                              type="range"
-                              min="0"
-                              max="360"
-                              value={targets.hue || 0}
-                              onChange={(e) => updateLookTarget(originalLookIndex, fixture.id, 'hue', e.target.value)}
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                          <div className="slider-group" style={{ marginBottom: '8px' }}>
-                            <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
-                              <span>Saturation</span>
-                              <span>{targets.sat || 0}%</span>
-                            </label>
-                            <input
-                              type="range"
-                              min="0"
-                              max="100"
-                              value={targets.sat || 0}
-                              onChange={(e) => updateLookTarget(originalLookIndex, fixture.id, 'sat', e.target.value)}
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                          <div className="slider-group" style={{ marginBottom: '8px' }}>
-                            <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
-                              <span>Brightness</span>
-                              <span>{targets.brightness || 0}%</span>
-                            </label>
-                            <input
-                              type="range"
-                              min="0"
-                              max="100"
-                              value={targets.brightness || 0}
-                              onChange={(e) => updateLookTarget(originalLookIndex, fixture.id, 'brightness', e.target.value)}
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                        </>
-                      ) : (
-                        // RGB mode: Show channel sliders
-                        targetChannels.map(channel => (
-                          <div key={channel.name} className="slider-group" style={{ marginBottom: '8px' }}>
-                            <label style={{ display: 'flex', justifyContent: 'space-between', fontSize: '12px', marginBottom: '4px' }}>
-                              <span>{channel.label.charAt(0).toUpperCase() + channel.label.slice(1)}</span>
-                              <span>{targets[channel.name] || 0}%</span>
-                            </label>
-                            <input
-                              type="range"
-                              min="0"
-                              max="100"
-                              value={targets[channel.name] || 0}
-                              onChange={(e) => updateLookTarget(originalLookIndex, fixture.id, channel.name, e.target.value)}
-                              style={{ width: '100%' }}
-                            />
-                          </div>
-                        ))
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-              </>
-              )}
-            </div>
-                );
-          })}
-
-              <button className="btn btn-primary" onClick={addLook} style={{ marginTop: '12px', fontSize: '24px', padding: '20px 40px' }}>
-                + Add Look
-              </button>
+              <PatchViewer
+                fixtures={config.fixtures}
+                fixtureProfiles={config.fixtureProfiles}
+                protocol={config.network?.protocol}
+                onMoveFixture={moveFixtureToAddress}
+              />
         </div>
       </div>
       )}
 
       {/* Show Layout Editor Tab */}
-      {activeTab === 'showlayout' && (
+      {canViewActiveTab && activeTab === 'showlayout' && (
       <div className="card settings-layout-editor">
         <div className="settings-section">
           <h3>Dashboard Layout Editor</h3>
@@ -4197,7 +4136,7 @@ const SettingsPage = () => {
                 <div>
                   <div className="settings-layout-card-header" style={{ marginBottom: isCollapsed ? '8px' : 0 }}>
                     <span
-                      onClick={() => setCollapsedLayouts(prev => ({ ...prev, [layout.id]: !prev[layout.id] }))}
+                      {...collapseToggleProps(!isCollapsed, () => setCollapsedLayouts(prev => ({ ...prev, [layout.id]: !prev[layout.id] })), `${isCollapsed ? 'Expand' : 'Collapse'} dashboard ${layout.name}`)}
                       className="settings-layout-collapse-toggle"
                       style={{ transform: isCollapsed ? 'rotate(-90deg)' : 'rotate(0deg)' }}
                     >▼</span>
@@ -4370,14 +4309,17 @@ const SettingsPage = () => {
                         />
                         <button
                           className="btn btn-secondary btn-small"
-                          onClick={() => {
-                            navigator.clipboard.writeText(`${window.location.origin}/dashboard/${layout.urlSlug}`);
-                          }}
+                          onClick={() => handleCopyDashboardUrl(layout.id, `${window.location.origin}/dashboard/${layout.urlSlug}`)}
                           style={{ padding: '8px 12px', fontSize: '12px' }}
                         >
-                          Copy
+                          {copyStatus?.layoutId === layout.id && copyStatus.ok ? 'Copied' : 'Copy'}
                         </button>
                       </div>
+                      {copyStatus?.layoutId === layout.id && !copyStatus.ok && (
+                        <div role="alert" style={{ color: '#ff8a8a', fontSize: '12px', marginTop: '4px' }}>
+                          Could not copy automatically. Select the URL above and copy it manually.
+                        </div>
+                      )}
                       <small>Direct link to this dashboard</small>
                     </div>
 
@@ -4446,7 +4388,7 @@ const SettingsPage = () => {
                           const dashboardAllowsAll = !layout.accessControl?.requireExplicitAccess;
                           return hasExplicitAccess || dashboardAllowsAll;
                         }).map((client) => {
-                          const shortId = client.id.substring(0, 6).toUpperCase();
+                          const shortId = (client.shortId || client.id.substring(0, 6).toUpperCase());
                           const isActive = activeClients.some(ac => ac.id === client.id);
                           // Use explicit dashboard role if set, otherwise use dashboard's default role
                           const isLocalServer = client.lastIp === '127.0.0.1' ||
@@ -4490,13 +4432,7 @@ const SettingsPage = () => {
                                   <button
                                     className="btn btn-primary"
                                     onClick={() => {
-                                      fetch(`/api/dashboards/${layout.id}/clients/${client.id}/approve`, {
-                                        method: 'POST'
-                                      })
-                                        .then(res => res.json())
-                                        .then(() => {
-                                          fetchConfig();
-                                        });
+                                      runClientAction('Failed to approve access request', `/api/dashboards/${layout.id}/clients/${client.id}/approve`, { method: 'POST' });
                                     }}
                                     style={{
                                       padding: '4px 10px',
@@ -4513,13 +4449,7 @@ const SettingsPage = () => {
                                   <button
                                     className="btn btn-danger"
                                     onClick={() => {
-                                      fetch(`/api/dashboards/${layout.id}/clients/${client.id}/deny`, {
-                                        method: 'POST'
-                                      })
-                                        .then(res => res.json())
-                                        .then(() => {
-                                          fetchConfig();
-                                        });
+                                      runClientAction('Failed to deny access request', `/api/dashboards/${layout.id}/clients/${client.id}/deny`, { method: 'POST' });
                                     }}
                                     style={{
                                       padding: '4px 10px',
@@ -4540,37 +4470,7 @@ const SettingsPage = () => {
                                   value={dashboardRole}
                                   disabled={disableRoleEdit}
                                   title={roleEditTitle}
-                                  onChange={(e) => {
-                                    const newRole = e.target.value;
-
-                                    // If setting to Editor, apply to ALL dashboards
-                                    if (newRole === 'editor') {
-                                      if (window.confirm(`Making this user an Editor will grant them Editor access to ALL dashboards. Continue?`)) {
-                                        // Update all dashboards
-                                        const updatePromises = config.showLayouts.map(layout =>
-                                          fetch(`/api/dashboards/${layout.id}/clients/${client.id}/role`, {
-                                            method: 'POST',
-                                            headers: { 'Content-Type': 'application/json' },
-                                            body: JSON.stringify({ role: 'editor' })
-                                          })
-                                        );
-
-                                        Promise.all(updatePromises)
-                                          .then(() => fetchConfig())
-                                          .catch(err => console.error('Failed to update roles:', err));
-                                      }
-                                    } else {
-                                      // Normal per-dashboard role update
-                                      fetch(`/api/dashboards/${layout.id}/clients/${client.id}/role`, {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ role: newRole })
-                                      })
-                                        .then(res => res.json())
-                                        .then(() => fetchConfig())
-                                        .catch(err => console.error('Failed to update role:', err));
-                                    }
-                                  }}
+                                  onChange={(e) => changeDashboardRole(layout.id, client.id, e.target.value)}
                                   style={{
                                     padding: '4px 6px',
                                     fontSize: '11px',
@@ -4772,13 +4672,8 @@ const SettingsPage = () => {
                                         const fixture = config.fixtures.find(f => f.id === item.id);
                                         const profile = config.fixtureProfiles?.find(p => p.id === fixture?.profileId);
 
-                                        // Check if RGB fixture (has red, green, blue channels)
-                                        const hasRed = profile?.channels?.some(ch => ch.name === 'red');
-                                        const hasGreen = profile?.channels?.some(ch => ch.name === 'green');
-                                        const hasBlue = profile?.channels?.some(ch => ch.name === 'blue');
-                                        const isRGB = hasRed && hasGreen && hasBlue;
-
-                                        if (!isRGB) return null;
+                                        // RGB fixture: RGB / RGBW control block, or legacy red+green+blue channels
+                                        if (!profileHasRgb(profile)) return null;
 
                                         return (
                                           <select
@@ -4828,7 +4723,7 @@ const SettingsPage = () => {
       )}
 
       {/* Cue List Tab */}
-      {activeTab === 'cuelist' && (
+      {canViewActiveTab && activeTab === 'cuelist' && (
       <div className="card">
         <div className="settings-section">
           <h3>Cue List</h3>
@@ -4917,7 +4812,7 @@ const SettingsPage = () => {
       )}
 
       {/* Export / Import Tab */}
-      {activeTab === 'export' && (
+      {canViewActiveTab && activeTab === 'export' && (
         <div className="card">
           <div className="settings-section">
             <h3>Project Files</h3>
@@ -4984,17 +4879,7 @@ const SettingsPage = () => {
                           try {
                             const parsed = JSON.parse(event.target.result);
                             if (window.confirm('This will replace the current project loaded in the app. Are you sure?')) {
-                              fetch('/api/config/import', {
-                                method: 'POST',
-                                headers: { 'Content-Type': 'application/json' },
-                                body: JSON.stringify(parsed)
-                              })
-                                .then((response) => {
-                                  if (!response.ok) {
-                                    throw new Error('Failed to import project');
-                                  }
-                                  return response.json();
-                                })
+                              requestJson('/api/config/import', jsonPost(parsed))
                                 .then((result) => {
                                   if (result?.config) {
                                     setConfig(result.config);
@@ -5004,7 +4889,7 @@ const SettingsPage = () => {
                                 })
                                 .catch(err => {
                                   console.error('Failed to save imported project:', err);
-                                  alert('Project loaded in memory but failed to save. Please try again.');
+                                  alert(`The project file was not loaded: ${err.message}`);
                                 });
                             }
                           } catch (err) {
@@ -5030,15 +4915,14 @@ const SettingsPage = () => {
                 className="btn btn-danger"
                 onClick={() => {
                   if (window.confirm('Reset all settings to defaults? This cannot be undone.')) {
-                    fetch('/api/config/reset', { method: 'POST' })
-                      .then(res => res.json())
+                    requestJson('/api/config/reset', { method: 'POST' })
                       .then(() => {
                         alert('Settings reset to defaults.');
                         window.location.reload();
                       })
                       .catch(err => {
                         console.error('Failed to reset config:', err);
-                        alert('Reset failed. Please try again.');
+                        alert(`Reset failed: ${err.message}`);
                       });
                   }
                 }}

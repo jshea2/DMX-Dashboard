@@ -1,17 +1,13 @@
-import React, { createContext, useContext, useEffect } from 'react';
+import React, { createContext, useContext } from 'react';
 import useWebSocket from '../hooks/useWebSocket';
 
 const WebSocketContext = createContext(null);
 
+// The one WebSocket connection for the whole app. Pages must use
+// useWebSocketContext() rather than calling useWebSocket() themselves, which
+// would open a second connection.
 export const WebSocketProvider = ({ children }) => {
   const websocket = useWebSocket();
-
-  useEffect(() => {
-    console.log('[WebSocketProvider] Mounted');
-    return () => {
-      console.log('[WebSocketProvider] Unmounting');
-    };
-  }, []);
 
   return (
     <WebSocketContext.Provider value={websocket}>

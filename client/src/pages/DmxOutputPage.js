@@ -1,62 +1,86 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
+import { apiFetch } from '../utils/api';
+
+const POLL_INTERVAL_MS = 100; // Update 10 times per second
 
 const DmxOutputPage = () => {
   const navigate = useNavigate();
   const [dmxData, setDmxData] = useState({});
+  // Always a string key as returned by /api/dmx-output ("1" for sACN, "artnet_n_s_u" for Art-Net)
   const [selectedUniverse, setSelectedUniverse] = useState(null);
   const [config, setConfig] = useState(null);
+  const inFlightRef = useRef(false);
 
   useEffect(() => {
-    fetchConfig();
-    fetchDmxOutput();
-    const interval = setInterval(fetchDmxOutput, 100); // Update 10 times per second
-    return () => clearInterval(interval);
-  }, []);
+    let cancelled = false;
 
-  const fetchConfig = () => {
-    fetch('/api/config')
-      .then(res => res.json())
-      .then(data => setConfig(data))
-      .catch(err => console.error('Failed to fetch config:', err));
-  };
-
-  const fetchDmxOutput = () => {
-    fetch('/api/dmx-output')
-      .then(res => res.json())
-      .then(data => {
-        console.log('DMX Output data:', data);
-        setDmxData(data);
-        // Set default universe if not set
-        if (!selectedUniverse && Object.keys(data).length > 0) {
-          const firstKey = Object.keys(data)[0];
-          // Handle both numeric and string keys (sACN vs Art-Net)
-          setSelectedUniverse(isNaN(firstKey) ? firstKey : parseInt(firstKey));
-        }
+    apiFetch('/api/config')
+      .then(res => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json();
       })
-      .catch(err => console.error('Failed to fetch DMX output:', err));
-  };
+      .then(data => { if (!cancelled) setConfig(data); })
+      .catch(err => console.error('Failed to fetch config:', err));
+
+    const fetchDmxOutput = () => {
+      // Don't poll while the tab is hidden, and never stack requests when the server is slow
+      if (document.visibilityState === 'hidden' || inFlightRef.current) return;
+      inFlightRef.current = true;
+      apiFetch('/api/dmx-output')
+        .then(res => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.json();
+        })
+        .then(data => {
+          if (cancelled || !data || typeof data !== 'object') return;
+          setDmxData(data);
+          // Keep the user's selection; only pick a default when nothing is selected
+          // or the selected universe no longer exists.
+          setSelectedUniverse(prev => {
+            if (prev != null && Object.prototype.hasOwnProperty.call(data, prev)) return prev;
+            const keys = Object.keys(data);
+            return keys.length > 0 ? keys[0] : null;
+          });
+        })
+        .catch(err => console.error('Failed to fetch DMX output:', err))
+        .finally(() => { inFlightRef.current = false; });
+    };
+
+    fetchDmxOutput();
+    const interval = setInterval(fetchDmxOutput, POLL_INTERVAL_MS);
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') fetchDmxOutput();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      cancelled = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
 
   // Handle both numeric (sACN) and string (Art-Net) universe keys
   const universes = Object.keys(dmxData).sort((a, b) => {
-    const aNum = parseInt(a);
-    const bNum = parseInt(b);
-    if (isNaN(aNum) || isNaN(bNum)) return a.localeCompare(b);
+    const aNum = Number(a);
+    const bNum = Number(b);
+    if (isNaN(aNum) || isNaN(bNum)) return a.localeCompare(b, undefined, { numeric: true });
     return aNum - bNum;
   });
 
-  const currentUniverseData = dmxData[selectedUniverse] || new Array(512).fill(0);
+  const currentUniverseData = (selectedUniverse != null && dmxData[selectedUniverse]) || new Array(512).fill(0);
 
-  // Format universe label based on protocol
+  // Format universe label from the key itself so every option is distinguishable
   const getUniverseLabel = (univ) => {
-    if (!config) return `Universe ${univ}`;
-
-    if (config.network.protocol === 'artnet') {
-      const artnet = config.network.artnet;
-      return `Art-Net Net:${artnet.net} Sub:${artnet.subnet} Univ:${artnet.universe}`;
-    } else {
+    const artnetMatch = /^artnet_(\d+)_(\d+)_(\d+)$/.exec(String(univ));
+    if (artnetMatch) {
+      return `Art-Net Net:${artnetMatch[1]} Sub:${artnetMatch[2]} Univ:${artnetMatch[3]}`;
+    }
+    if (config?.network?.protocol === 'sacn') {
       return `sACN Universe ${univ}`;
     }
+    return `Universe ${univ}`;
   };
 
   // Create grid of DMX values (16 columns)
@@ -84,11 +108,8 @@ const DmxOutputPage = () => {
         <div className="form-group">
           <label>Universe</label>
           <select
-            value={selectedUniverse}
-            onChange={(e) => {
-              const val = e.target.value;
-              setSelectedUniverse(isNaN(val) ? val : parseInt(val));
-            }}
+            value={selectedUniverse ?? ''}
+            onChange={(e) => setSelectedUniverse(e.target.value === '' ? null : e.target.value)}
           >
             {universes.length === 0 && <option value="">No universes configured</option>}
             {universes.map(univ => (

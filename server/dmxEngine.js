@@ -1,119 +1,22 @@
 const config = require('./config');
 const state = require('./state');
+const { getDefaultValueForComponent, getProfileControls } = require('./defaults');
 
-// Convert HSV to RGB
-// H: 0-360, S: 0-1, V: 0-1
-// Returns: {r, g, b} 0-255
-function hsvToRgb(h, s, v) {
-  let r, g, b;
+const UNIVERSE_SIZE = 512;
 
-  const c = v * s;
-  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
-  const m = v - c;
-
-  let rPrime, gPrime, bPrime;
-
-  if (h >= 0 && h < 60) {
-    [rPrime, gPrime, bPrime] = [c, x, 0];
-  } else if (h >= 60 && h < 120) {
-    [rPrime, gPrime, bPrime] = [x, c, 0];
-  } else if (h >= 120 && h < 180) {
-    [rPrime, gPrime, bPrime] = [0, c, x];
-  } else if (h >= 180 && h < 240) {
-    [rPrime, gPrime, bPrime] = [0, x, c];
-  } else if (h >= 240 && h < 300) {
-    [rPrime, gPrime, bPrime] = [x, 0, c];
-  } else {
-    [rPrime, gPrime, bPrime] = [c, 0, x];
-  }
-
-  r = Math.round((rPrime + m) * 255);
-  g = Math.round((gPrime + m) * 255);
-  b = Math.round((bPrime + m) * 255);
-
-  return { r, g, b };
+function toPercent(value) {
+  const numericValue = Number(value);
+  if (value === null || value === undefined || !Number.isFinite(numericValue)) return null;
+  return Math.max(0, Math.min(100, numericValue));
 }
 
-// Convert hue (0-360) and brightness (0-100) to RGB (0-255)
-function hueBrightnessToRgb(hue, brightness) {
-  const s = 1.0; // Full saturation
-  const v = brightness / 100;
-  return hsvToRgb(hue, s, v);
-}
-
-// Clamp value between min and max
-function clamp(value, min, max) {
-  return Math.max(min, Math.min(max, value));
-}
-
-function getDefaultValueForComponent(control, component) {
-  const defaultVal = control.defaultValue;
-  if (!defaultVal) {
-    if (component.type === 'intensity') return 0;
-    if (component.type === 'red' || component.type === 'green' || component.type === 'blue') return 100;
-    if (component.type === 'white' || component.type === 'amber') return 100;
-    return 0;
-  }
-
-  if (defaultVal.type === 'rgb') {
-    if (component.type === 'red') return (defaultVal.r || 0) * 100;
-    if (component.type === 'green') return (defaultVal.g || 0) * 100;
-    if (component.type === 'blue') return (defaultVal.b || 0) * 100;
-  } else if (defaultVal.type === 'rgbw') {
-    if (component.type === 'red') return (defaultVal.r || 0) * 100;
-    if (component.type === 'green') return (defaultVal.g || 0) * 100;
-    if (component.type === 'blue') return (defaultVal.b || 0) * 100;
-    if (component.type === 'white') return (defaultVal.w || 0) * 100;
-  } else if (defaultVal.type === 'scalar') {
-    return (defaultVal.v || 0) * 100;
-  } else if (defaultVal.type === 'xy') {
-    const hasPanFine = control.components?.some(comp => comp.type === 'panFine');
-    const hasTiltFine = control.components?.some(comp => comp.type === 'tiltFine');
-    const panNormalized = defaultVal.x || 0.5;
-    const tiltNormalized = defaultVal.y || 0.5;
-
-    if (component.type === 'pan') {
-      if (hasPanFine) {
-        const raw = Math.round(Math.max(0, Math.min(1, panNormalized)) * 65535);
-        return ((raw >> 8) / 255) * 100;
-      }
-      return panNormalized * 100;
-    }
-    if (component.type === 'panFine') {
-      const raw = Math.round(Math.max(0, Math.min(1, panNormalized)) * 65535);
-      return ((raw & 0xff) / 255) * 100;
-    }
-    if (component.type === 'tilt') {
-      if (hasTiltFine) {
-        const raw = Math.round(Math.max(0, Math.min(1, tiltNormalized)) * 65535);
-        return ((raw >> 8) / 255) * 100;
-      }
-      return tiltNormalized * 100;
-    }
-    if (component.type === 'tiltFine') {
-      const raw = Math.round(Math.max(0, Math.min(1, tiltNormalized)) * 65535);
-      return ((raw & 0xff) / 255) * 100;
-    }
-  }
-
-  return 0;
+function percentToDmx(percent) {
+  return Math.max(0, Math.min(255, Math.round((percent / 100) * 255)));
 }
 
 // Helper to get profile for a fixture
 function getProfile(cfg, fixture) {
   return cfg.fixtureProfiles?.find(p => p.id === fixture.profileId);
-}
-
-// Check if profile has specific channel types (for backwards compatibility)
-function profileHasChannel(profile, channelName) {
-  return profile?.channels?.some(ch => ch.name === channelName);
-}
-
-// Check if this is an RGB-type profile (has red, green, blue channels)
-function isRgbProfile(profile) {
-  return profileHasChannel(profile, 'red') && 
-         profileHasChannel(profile, 'green') && 
-         profileHasChannel(profile, 'blue');
 }
 
 function getActiveCueSnapshots(currentState, cfg) {
@@ -122,12 +25,6 @@ function getActiveCueSnapshots(currentState, cfg) {
   const cuePlayback = currentState.cuePlayback || {};
   const cueLists = cfg.cueLists || [];
   const layoutsById = new Map((cfg.showLayouts || []).map(layout => [layout.id, layout]));
-
-  const toPercent = (value) => {
-    const numericValue = Number(value);
-    if (!Number.isFinite(numericValue)) return null;
-    return Math.max(0, Math.min(100, numericValue));
-  };
 
   Object.entries(cuePlayback).forEach(([dashboardId, playback]) => {
     if (!playback) return;
@@ -191,12 +88,6 @@ function getActiveCueSnapshots(currentState, cfg) {
 function getCueChannelValue(snapshot, fixtureId, channelName) {
   if (!snapshot) return null;
 
-  const toPercent = (value) => {
-    const numericValue = Number(value);
-    if (!Number.isFinite(numericValue)) return null;
-    return Math.max(0, Math.min(100, numericValue));
-  };
-
   if (snapshot.transition) {
     const fromFixtureTargets = snapshot.transition.fromTargets?.[fixtureId];
     const toFixtureTargets = snapshot.transition.toTargets?.[fixtureId]
@@ -220,148 +111,97 @@ class DMXEngine {
     this.initializeUniverses();
   }
 
-  // Get universe key for a fixture based on protocol
+  // Get universe key for a fixture based on protocol.
+  // Returns null when the fixture's addressing is not usable.
   getUniverseKey(cfg, fixture) {
     if (cfg.network.protocol === 'artnet') {
       // For Art-Net: encode net/subnet/universe into a unique key
-      const net = fixture.artnetNet || 0;
-      const subnet = fixture.artnetSubnet || 0;
-      const universe = fixture.artnetUniverse || 0;
+      const net = Number(fixture.artnetNet) || 0;
+      const subnet = Number(fixture.artnetSubnet) || 0;
+      const universe = Number(fixture.artnetUniverse) || 0;
       return `artnet_${net}_${subnet}_${universe}`;
-    } else {
-      // For sACN: use the universe number directly
-      return fixture.universe;
     }
+    // For sACN: use the universe number directly
+    const universe = Number(fixture.universe);
+    if (!Number.isInteger(universe) || universe < 1 || universe > 63999) return null;
+    return String(universe);
   }
 
+  // Keep exactly one zeroed buffer per universe the current patch uses.
+  // Buffers for universes that are no longer patched (a fixture moved, or the
+  // protocol changed) are dropped so they stop being transmitted.
   initializeUniverses() {
     const cfg = config.get();
-    // Initialize universe buffers based on fixtures
-    cfg.fixtures.forEach(fixture => {
+    const needed = new Set();
+    (cfg.fixtures || []).forEach(fixture => {
       const universeKey = this.getUniverseKey(cfg, fixture);
-      if (!this.universes[universeKey]) {
-        this.universes[universeKey] = new Array(512).fill(0);
+      if (universeKey !== null) needed.add(universeKey);
+    });
+
+    Object.keys(this.universes).forEach(key => {
+      if (!needed.has(key)) delete this.universes[key];
+    });
+    needed.forEach(key => {
+      if (!this.universes[key] || this.universes[key].length !== UNIVERSE_SIZE) {
+        this.universes[key] = new Array(UNIVERSE_SIZE).fill(0);
+      } else {
+        this.universes[key].fill(0);
       }
     });
+    return cfg;
   }
 
   computeOutput() {
     const currentState = state.get();
-    const cfg = config.get();
-    const activeCueSnapshots = getActiveCueSnapshots(currentState, cfg);
-
-    // Reinitialize universes in case fixtures changed
-    cfg.fixtures.forEach(fixture => {
-      const universeKey = this.getUniverseKey(cfg, fixture);
-      if (!this.universes[universeKey]) {
-        this.universes[universeKey] = new Array(512).fill(0);
-      }
-    });
-
-    // Clear all universes
-    Object.keys(this.universes).forEach(univ => {
-      this.universes[univ].fill(0);
-    });
+    const cfg = this.initializeUniverses();
 
     // If blackout, return empty buffers
     if (currentState.blackout) {
       return this.universes;
     }
 
+    const activeCueSnapshots = getActiveCueSnapshots(currentState, cfg);
+    const looks = cfg.looks || [];
+
     // HTP (Highest Takes Precedence) blending
-    cfg.fixtures.forEach(fixture => {
+    (cfg.fixtures || []).forEach(fixture => {
       const fixtureId = fixture.id;
       const universeKey = this.getUniverseKey(cfg, fixture);
-      const universe = this.universes[universeKey];
+      const universe = universeKey !== null ? this.universes[universeKey] : null;
       const profile = getProfile(cfg, fixture);
+      const startAddress = Number(fixture.startAddress);
+
+      if (!universe || !profile || !Number.isInteger(startAddress)) return;
+
       const isFixtureOverridden = currentState.overriddenFixtures?.[fixtureId]?.active;
       const isCueOverridden = currentState.cueOverrides?.[fixtureId]?.active;
+      const fixtureState = currentState.fixtures?.[fixtureId];
 
-      if (!universe || !profile) return;
+      getProfileControls(profile).forEach(control => {
+        (control.components || []).forEach(component => {
+          const channelName = component.name;
+          const dmxAddress = startAddress + Number(component.offset);
+          // Never write outside the universe: a fixture patched past 512 simply
+          // has its overflowing channels dropped.
+          if (!Number.isInteger(dmxAddress) || dmxAddress < 1 || dmxAddress > UNIVERSE_SIZE) return;
 
-      // Use Control Blocks to process each component
-      if (profile.controls) {
-        // New Control Blocks schema
-        profile.controls.forEach(control => {
-          if (!control.components) return;
-          control.components.forEach(component => {
-            const channelName = component.name;
-            const dmxAddress = fixture.startAddress + component.offset;
-
-            // Collect all sources for this channel for HTP comparison
-            const sources = [];
-
-            // Source 1: Individual fixture control (direct channel values)
-            const fixtureState = currentState.fixtures[fixtureId];
-            if (fixtureState) {
-              const value = fixtureState[channelName];
-              if (value > 0) {
-                sources.push(Math.round((value / 100) * 255));
-              }
-            }
-
-            // Source 2+: Each look's contribution (blend from defaults unless overridden)
-            if (!isFixtureOverridden) {
-              cfg.looks.forEach(look => {
-                const lookLevel = currentState.looks[look.id] ?? 0;
-                if (look.targets[fixtureId]) {
-                  const target = look.targets[fixtureId];
-                  const targetValue = target[channelName];
-                  if (targetValue !== undefined) {
-                    const defaultValue = getDefaultValueForComponent(control, component);
-                    const effectiveValue = defaultValue + (targetValue - defaultValue) * lookLevel;
-                    sources.push(Math.round((effectiveValue / 100) * 255));
-                  }
-                }
-              });
-            }
-
-            // Source N+: Active cue contributions (unless this fixture has cue override)
-            if (!isCueOverridden) {
-              activeCueSnapshots.forEach(snapshot => {
-                const cueValue = getCueChannelValue(snapshot, fixtureId, channelName);
-                if (cueValue === null) return;
-                sources.push(Math.round((cueValue / 100) * 255));
-              });
-            }
-
-            // Apply HTP: Take the highest value
-            const maxValue = Math.max(0, ...sources);
-            universe[dmxAddress - 1] = clamp(maxValue, 0, 255);
-          });
-        });
-      } else if (profile.channels) {
-        // Legacy fallback (shouldn't happen after migration)
-        console.warn(`[DMX] Profile ${profile.id} still has old 'channels' schema`);
-        profile.channels.forEach(channel => {
-          const channelName = channel.name;
-          const dmxAddress = fixture.startAddress + channel.offset;
-
-          // Collect all sources for this channel for HTP comparison
-          const sources = [];
+          let maxValue = 0;
 
           // Source 1: Individual fixture control (direct channel values)
-          const fixtureState = currentState.fixtures[fixtureId];
-          if (fixtureState) {
-            const value = fixtureState[channelName];
-            if (value > 0) {
-              sources.push(Math.round((value / 100) * 255));
-            }
+          const directValue = toPercent(fixtureState?.[channelName]);
+          if (directValue !== null && directValue > 0) {
+            maxValue = Math.max(maxValue, percentToDmx(directValue));
           }
 
           // Source 2+: Each look's contribution (blend from defaults unless overridden)
           if (!isFixtureOverridden) {
-            cfg.looks.forEach(look => {
-              const lookLevel = currentState.looks[look.id] ?? 0;
-              if (look.targets[fixtureId]) {
-                const target = look.targets[fixtureId];
-                const targetValue = target[channelName];
-                if (targetValue !== undefined) {
-                  const defaultValue = 0;
-                  const effectiveValue = defaultValue + (targetValue - defaultValue) * lookLevel;
-                  sources.push(Math.round((effectiveValue / 100) * 255));
-                }
-              }
+            looks.forEach(look => {
+              const targetValue = toPercent(look.targets?.[fixtureId]?.[channelName]);
+              if (targetValue === null) return;
+              const lookLevel = Number(currentState.looks?.[look.id]) || 0;
+              const defaultValue = getDefaultValueForComponent(control, component);
+              const effectiveValue = defaultValue + (targetValue - defaultValue) * lookLevel;
+              maxValue = Math.max(maxValue, percentToDmx(effectiveValue));
             });
           }
 
@@ -370,22 +210,21 @@ class DMXEngine {
             activeCueSnapshots.forEach(snapshot => {
               const cueValue = getCueChannelValue(snapshot, fixtureId, channelName);
               if (cueValue === null) return;
-              sources.push(Math.round((cueValue / 100) * 255));
+              maxValue = Math.max(maxValue, percentToDmx(cueValue));
             });
           }
 
-          // Apply HTP: Take the highest value
-          const maxValue = Math.max(0, ...sources);
-          universe[dmxAddress - 1] = clamp(maxValue, 0, 255);
+          // HTP also applies between fixtures patched onto the same address.
+          universe[dmxAddress - 1] = Math.max(universe[dmxAddress - 1], maxValue);
         });
-      }
+      });
     });
 
     return this.universes;
   }
 
   getUniverse(universeNum) {
-    return this.universes[universeNum] || new Array(512).fill(0);
+    return this.universes[universeNum] || new Array(UNIVERSE_SIZE).fill(0);
   }
 }
 

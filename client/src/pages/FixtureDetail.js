@@ -1,16 +1,24 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
 import { useParams, useNavigate, useLocation } from 'react-router-dom';
 import { useWebSocketContext } from '../contexts/WebSocketContext';
 import { rgbToHsv, hsvToRgb } from '../utils/color';
 import ColorWheel from '../components/ColorWheel';
 import Slider from '../components/Slider';
 import './FixtureDetail.css';
+import { apiFetch } from '../utils/api';
 
 const COLOR_EDIT_MODES = ['wheel', 'hsv', 'rgb'];
 const ATTRIBUTE_CLIPBOARD_STORAGE_KEY = 'fixture-attribute-clipboard:v1';
 const PROFILE_LINK_STORAGE_KEY = 'fixture-profile-link-map:v1';
 
 const isValidColorEditMode = (mode) => COLOR_EDIT_MODES.includes(mode);
+
+// Normalized (0-1) default with a fallback that still honours an explicit 0.
+const normalizedDefaultOr = (rawValue, fallback) => {
+  if (rawValue === null || rawValue === undefined || rawValue === '') return fallback;
+  const numeric = Number(rawValue);
+  return Number.isFinite(numeric) ? numeric : fallback;
+};
 
 const getColorEditModeStorageKey = (fixtureId, controlId) =>
   `fixture-color-edit-mode:${fixtureId}:${controlId}`;
@@ -19,9 +27,14 @@ function FixtureDetail() {
   const { fixtureId } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const dashboardId = location.state?.dashboardId;
-  const { state, sendUpdate, setFixtureHsv, hsvCache, configVersion } = useWebSocketContext();
+  const locationDashboardId = location.state?.dashboardId;
+  const { state, sendUpdate, setFixtureHsv, hsvCache, configVersion, role, getDashboardRole, serverNow } = useWebSocketContext();
   const [config, setConfig] = useState(null);
+  const [configError, setConfigError] = useState('');
+  const configRequestSeqRef = useRef(0);
+  const hasConfigRef = useRef(false);
+  const hsvCacheRef = useRef(hsvCache);
+  hsvCacheRef.current = hsvCache;
   const [activeTab, setActiveTab] = useState(null);
   const [colorEditModeByControl, setColorEditModeByControl] = useState({});
   const [manuallyAdjusted, setManuallyAdjusted] = useState({}); // Tracks channels manually touched
@@ -32,21 +45,59 @@ function FixtureDetail() {
   const [copyPasteStatus, setCopyPasteStatus] = useState('');
   const [profileLinkMap, setProfileLinkMap] = useState({});
 
-  const fetchConfig = useCallback(() => {
-    fetch('/api/config')
-      .then(res => res.json())
-      .then(data => setConfig(data))
-      .catch(err => console.error('Failed to fetch config:', err));
+  const fetchConfig = useCallback(async () => {
+    const requestSeq = ++configRequestSeqRef.current;
+    try {
+      const res = await apiFetch('/api/config');
+      if (!res.ok) {
+        throw new Error(`Server returned ${res.status}`);
+      }
+      const data = await res.json();
+      // Ignore responses that arrive out of order (or after unmount)
+      if (requestSeq !== configRequestSeqRef.current) return;
+      if (!data || typeof data !== 'object') {
+        throw new Error('Server returned an empty configuration');
+      }
+      hasConfigRef.current = true;
+      setConfig(data);
+      setConfigError('');
+    } catch (err) {
+      if (requestSeq !== configRequestSeqRef.current) return;
+      console.error('Failed to fetch config:', err);
+      // Keep showing the last good config if we have one
+      if (!hasConfigRef.current) {
+        setConfigError(err?.message || 'Could not reach the server');
+      }
+    }
   }, []);
 
-  // Fetch config
-  useEffect(() => {
-    fetchConfig();
-  }, [fetchConfig]);
-
+  // Fetch config on mount and whenever the server reports a config change
   useEffect(() => {
     fetchConfig();
   }, [configVersion, fetchConfig]);
+
+  useEffect(() => () => {
+    // Invalidate any in-flight request on unmount
+    configRequestSeqRef.current += 1;
+  }, []);
+
+  // Dashboard context: prefer the one we navigated from; otherwise (direct URL /
+  // refresh) derive it from config so the server applies the right dashboard role.
+  const dashboardId = useMemo(() => {
+    if (locationDashboardId) return locationDashboardId;
+    const layouts = (config?.showLayouts || []).filter(Boolean);
+    const layoutHasFixture = (layout) => (layout.sections || []).some(
+      section => (section?.items || []).some(item => item?.type === 'fixture' && item.id === fixtureId)
+    );
+    const activeLayout = layouts.find(layout => layout.id === config?.activeLayoutId);
+    if (activeLayout && layoutHasFixture(activeLayout)) return activeLayout.id;
+    return layouts.find(layoutHasFixture)?.id;
+  }, [locationDashboardId, config?.showLayouts, config?.activeLayoutId, fixtureId]);
+
+  const effectiveRole = (dashboardId && typeof getDashboardRole === 'function')
+    ? getDashboardRole(dashboardId)
+    : (role || 'viewer');
+  const isViewer = effectiveRole === 'viewer';
 
   // Find the fixture in config
   const fixture = config?.fixtures?.find(f => f.id === fixtureId);
@@ -71,9 +122,15 @@ function FixtureDetail() {
 
   const toggleProfileLink = useCallback(() => {
     if (!profile?.id) return;
+    if (isViewer) return;
     const willEnable = !profileLinkMap[profile.id];
     const nextMap = { ...profileLinkMap };
-    nextMap[profile.id] = willEnable;
+    if (willEnable) {
+      nextMap[profile.id] = true;
+    } else {
+      // Match Dashboard: unlinked profiles are removed from the map
+      delete nextMap[profile.id];
+    }
     persistProfileLinkMap(nextMap);
 
     const totalSameProfile = (config?.fixtures || []).filter(f => f?.profileId === profile.id).length;
@@ -82,9 +139,11 @@ function FixtureDetail() {
     } else {
       setCopyPasteStatus('↯ Link disabled');
     }
-  }, [profile?.id, profileLinkMap, persistProfileLinkMap, config?.fixtures]);
+  }, [profile?.id, profileLinkMap, persistProfileLinkMap, config?.fixtures, isViewer]);
 
   const sendFixtureUpdate = useCallback((data) => {
+    // Viewers cannot drive controls; the server would reject the update anyway.
+    if (isViewer) return;
     if (!isProfileLinked || !profile?.id || linkedFixtureIds.length === 0) {
       sendUpdate(data, dashboardId);
       return;
@@ -119,8 +178,18 @@ function FixtureDetail() {
       });
     }
 
+    if (data.cueOverrides && Object.prototype.hasOwnProperty.call(data.cueOverrides, fixtureId)) {
+      const sourceCueOverride = data.cueOverrides[fixtureId];
+      payload.cueOverrides = { ...data.cueOverrides };
+      linkedFixtureIds.forEach(targetId => {
+        payload.cueOverrides[targetId] = (sourceCueOverride === null || typeof sourceCueOverride !== 'object')
+          ? sourceCueOverride
+          : { ...sourceCueOverride };
+      });
+    }
+
     sendUpdate(payload, dashboardId);
-  }, [isProfileLinked, profile?.id, linkedFixtureIds, sendUpdate, dashboardId, fixtureId]);
+  }, [isViewer, isProfileLinked, profile?.id, linkedFixtureIds, sendUpdate, dashboardId, fixtureId]);
 
   useEffect(() => {
     if (!fixtureId || !Array.isArray(profile?.controls)) return;
@@ -249,6 +318,22 @@ function FixtureDetail() {
     }
   }, [state?.overriddenFixtures, fixtureId, profile]);
 
+  // When the override is cleared on the server (another device, Clear All, cue GO...),
+  // drop the local override flags so the page shows look/cue values again.
+  const serverLookOverrideActive = Boolean(state?.overriddenFixtures?.[fixtureId]?.active);
+  const serverCueOverrideActive = Boolean(state?.cueOverrides?.[fixtureId]?.active);
+  const serverOverrideActive = serverLookOverrideActive || serverCueOverrideActive;
+  const prevServerOverrideRef = useRef({ fixtureId, active: serverOverrideActive });
+  useEffect(() => {
+    const prev = prevServerOverrideRef.current;
+    prevServerOverrideRef.current = { fixtureId, active: serverOverrideActive };
+    if (prev.fixtureId !== fixtureId) return;
+    if (prev.active && !serverOverrideActive) {
+      setChannelOverrides({});
+      setOverriddenLooks([]);
+    }
+  }, [serverOverrideActive, fixtureId]);
+
   const getCueChannelValue = useCallback((snapshot, targetFixtureId, channelName) => {
     const toPercent = (value) => {
       const numeric = Number(value);
@@ -279,7 +364,8 @@ function FixtureDetail() {
   const activeCueSnapshots = useMemo(() => {
     if (!state || !config) return [];
 
-    const nowMs = Date.now();
+    // Cue timestamps are on the server's clock, so compare against that.
+    const nowMs = typeof serverNow === 'function' ? serverNow() : Date.now();
     const cuePlaybackByDashboard = state?.cuePlayback || {};
     const cueLists = config?.cueLists || [];
     const layoutsById = new Map((config?.showLayouts || []).map(layout => [layout.id, layout]));
@@ -342,7 +428,7 @@ function FixtureDetail() {
     });
 
     return snapshots;
-  }, [state, config]);
+  }, [state, config, serverNow]);
 
   const activeCueForFixture = useMemo(() => {
     for (const snapshot of activeCueSnapshots) {
@@ -400,8 +486,8 @@ function FixtureDetail() {
       } else if (defaultVal.type === 'xy') {
         const hasPanFine = control.components?.some(comp => comp.type === 'panFine');
         const hasTiltFine = control.components?.some(comp => comp.type === 'tiltFine');
-        const panNormalized = defaultVal.x || 0.5;
-        const tiltNormalized = defaultVal.y || 0.5;
+        const panNormalized = normalizedDefaultOr(defaultVal.x, 0.5);
+        const tiltNormalized = normalizedDefaultOr(defaultVal.y, 0.5);
 
         if (component.type === 'pan') {
           if (hasPanFine) {
@@ -619,7 +705,16 @@ function FixtureDetail() {
     const b = blueMeta?.displayValue ?? 0;
 
     if (r > 0 || g > 0 || b > 0) {
-      setFixtureHsv(fixtureId, rgbToHsv(r, g, b));
+      const nextHsv = rgbToHsv(r, g, b);
+      const cached = hsvCacheRef.current?.[fixtureId];
+      const unchanged = cached
+        && Math.abs((cached.h ?? 0) - nextHsv.h) < 0.01
+        && Math.abs((cached.s ?? 0) - nextHsv.s) < 0.01
+        && Math.abs((cached.v ?? 0) - nextHsv.v) < 0.01;
+      // Only write when the value actually changed (avoids re-rendering every consumer per message)
+      if (!unchanged) {
+        setFixtureHsv(fixtureId, nextHsv);
+      }
     }
   }, [profile, fixtureId, htpMetadata, manuallyAdjusted, setFixtureHsv]);
 
@@ -711,8 +806,8 @@ function FixtureDetail() {
       } else if (defaultVal.type === 'xy') {
         const hasPanFine = control.components?.some(comp => comp.type === 'panFine');
         const hasTiltFine = control.components?.some(comp => comp.type === 'tiltFine');
-        const panNormalized = defaultVal.x || 0.5;
-        const tiltNormalized = defaultVal.y || 0.5;
+        const panNormalized = normalizedDefaultOr(defaultVal.x, 0.5);
+        const tiltNormalized = normalizedDefaultOr(defaultVal.y, 0.5);
         const panRaw = Math.round(Math.max(0, Math.min(1, panNormalized)) * 65535);
         const tiltRaw = Math.round(Math.max(0, Math.min(1, tiltNormalized)) * 65535);
 
@@ -820,6 +915,7 @@ function FixtureDetail() {
   }, [htpMetadata, state.looks]);
 
   const applyFixtureChannelUpdates = useCallback((channelUpdates = {}, options = {}) => {
+    if (isViewer) return;
     const updateKeys = Object.keys(channelUpdates || {});
     if (updateKeys.length === 0 && !options.fixtureHsvPayload) return;
 
@@ -874,6 +970,7 @@ function FixtureDetail() {
       } : {})
     });
   }, [
+    isViewer,
     getActiveLooksForFixture,
     state?.overriddenFixtures,
     state?.cueOverrides,
@@ -967,7 +1064,7 @@ function FixtureDetail() {
   }, [buildAttributeClipboardPayload]);
 
   const applyAttributePaste = useCallback((clipboard) => {
-    if (!clipboard || !profile?.controls) return;
+    if (isViewer || !clipboard || !profile?.controls) return;
 
     const sourceChannels = clipboard.channelsByName || {};
     const sourceChannelsLower = clipboard.channelsByNameLower || {};
@@ -1041,7 +1138,7 @@ function FixtureDetail() {
     applyFixtureChannelUpdates(updates, { fixtureHsvPayload });
 
     setCopyPasteStatus(`Pasted to ${fixture?.name || fixtureId}`);
-  }, [profile, applyFixtureChannelUpdates, htpMetadata, fixtureState, setFixtureHsv, fixtureId, fixture]);
+  }, [isViewer, profile, applyFixtureChannelUpdates, htpMetadata, fixtureState, setFixtureHsv, fixtureId, fixture]);
 
   const handlePasteAttributes = useCallback(() => {
     const clipboard = attributeClipboard || readAttributeClipboard();
@@ -1055,7 +1152,7 @@ function FixtureDetail() {
   const canPasteAttributes = Boolean(attributeClipboard && Array.isArray(attributeClipboard.components) && attributeClipboard.components.length > 0);
 
   const handleClear = () => {
-    if (!profile) return;
+    if (!profile || isViewer) return;
 
     const hasActiveLook = getActiveLooksForFixture().length > 0;
     const hasActiveCue = Boolean(activeCueForFixture);
@@ -1165,6 +1262,7 @@ function FixtureDetail() {
       const valTrack = `linear-gradient(to right, #000 0%, rgb(${Math.round(valEnd.r * 2.55)}, ${Math.round(valEnd.g * 2.55)}, ${Math.round(valEnd.b * 2.55)}) 100%)`;
 
       const applyRgbChannels = (nextRgb, hsvOverride = null) => {
+        if (isViewer) return;
         const normalizedRgb = {
           r: Math.max(0, Math.min(100, nextRgb.r ?? 0)),
           g: Math.max(0, Math.min(100, nextRgb.g ?? 0)),
@@ -1270,6 +1368,7 @@ function FixtureDetail() {
               hasManualValue={hasOverrides || isActiveControl}
               initialHsv={cachedHsv}
               onChange={(h, s, v) => applyHsvChange(h, s, v)}
+              disabled={isViewer}
               isOverridden={false}
               isFrozen={false}
               lookContributors={[]}
@@ -1280,6 +1379,7 @@ function FixtureDetail() {
           {selectedColorMode === 'hsv' && (
             <div className="color-edit-sliders">
               <Slider
+                disabled={isViewer}
                 label="Hue"
                 value={displayHue}
                 min={0}
@@ -1296,6 +1396,7 @@ function FixtureDetail() {
                 customTrackGradient={hueTrack}
               />
               <Slider
+                disabled={isViewer}
                 label="Saturation"
                 value={displaySat}
                 min={0}
@@ -1313,6 +1414,7 @@ function FixtureDetail() {
               />
               {!isStrictDimmerColor && (
                 <Slider
+                  disabled={isViewer}
                   label="Brightness"
                   value={displayBrightness}
                   min={0}
@@ -1338,6 +1440,7 @@ function FixtureDetail() {
           {selectedColorMode === 'rgb' && (
             <div className="color-edit-sliders">
               <Slider
+                disabled={isViewer}
                 label="Red"
                 value={redMeta.displayValue || 0}
                 min={0}
@@ -1359,6 +1462,7 @@ function FixtureDetail() {
                 lookIntensity={0}
               />
               <Slider
+                disabled={isViewer}
                 label="Green"
                 value={greenMeta.displayValue || 0}
                 min={0}
@@ -1380,6 +1484,7 @@ function FixtureDetail() {
                 lookIntensity={0}
               />
               <Slider
+                disabled={isViewer}
                 label="Blue"
                 value={blueMeta.displayValue || 0}
                 min={0}
@@ -1470,6 +1575,7 @@ function FixtureDetail() {
       };
 
       const applyPanTilt = (nextPanNormalized, nextTiltNormalized) => {
+        if (isViewer) return;
         const channelUpdates = buildPanTiltUpdates(nextPanNormalized, nextTiltNormalized);
 
         setManuallyAdjusted(prev => {
@@ -1504,6 +1610,7 @@ function FixtureDetail() {
       };
 
       const handlePadPointerDown = (event) => {
+        if (isViewer) return;
         event.preventDefault();
         const element = event.currentTarget;
 
@@ -1558,12 +1665,18 @@ function FixtureDetail() {
                 step={1}
                 value={panAxisValue}
                 className="pan-tilt-slider pan-tilt-slider-x"
+                disabled={isViewer}
                 onChange={(e) => handlePanSliderChange(parseInt(e.target.value, 10) || 0)}
               />
             </div>
 
             <div className="pan-tilt-main-row">
-              <div className="pan-tilt-pad" onPointerDown={handlePadPointerDown}>
+              <div
+                className="pan-tilt-pad"
+                onPointerDown={handlePadPointerDown}
+                aria-disabled={isViewer || undefined}
+                style={isViewer ? { opacity: 0.5, cursor: 'not-allowed' } : undefined}
+              >
                 <div className="pan-tilt-pad-grid" />
                 <div
                   className="pan-tilt-pad-handle"
@@ -1584,6 +1697,7 @@ function FixtureDetail() {
                   step={1}
                   value={tiltAxisValue}
                   className="pan-tilt-slider pan-tilt-slider-y"
+                  disabled={isViewer}
                   onChange={(e) => handleTiltSliderChange(parseInt(e.target.value, 10) || 0)}
                 />
               </div>
@@ -1600,6 +1714,7 @@ function FixtureDetail() {
         <div key={control.id} className="control-block">
           <h3>{control.label}</h3>
           <Slider
+            disabled={isViewer}
             value={meta.displayValue}
             onChange={(val) => {
               // Mark channel as manually adjusted
@@ -1625,6 +1740,7 @@ function FixtureDetail() {
               applyFixtureChannelUpdates({ [comp.name]: val, ...seededRgbChannels });
             }}
             label=""
+            ariaLabel={control.label || comp?.name || 'Level'}
             color="intensity"
             lookContributors={[]} // No colored outline from looks
             hasManualValue={false} // No manual value indicator on controls
@@ -1647,6 +1763,7 @@ function FixtureDetail() {
         <div key={control.id} className="control-block">
           <h3>{control.label}</h3>
           <Slider
+            disabled={isViewer}
             value={displayValue}
             min={0}
             max={255}
@@ -1673,6 +1790,7 @@ function FixtureDetail() {
               applyFixtureChannelUpdates({ [comp.name]: scaledValue });
             }}
             label=""
+            ariaLabel={control.label || comp?.name || 'Level'}
             color="intensity"
             lookContributors={[]}
             hasManualValue={false}
@@ -1693,6 +1811,7 @@ function FixtureDetail() {
         <div key={control.id} className="control-block">
           <h3>{control.label}</h3>
           <Slider
+            disabled={isViewer}
             value={displayValue}
             min={0}
             max={255}
@@ -1719,6 +1838,7 @@ function FixtureDetail() {
               applyFixtureChannelUpdates({ [comp.name]: scaledValue });
             }}
             label=""
+            ariaLabel={control.label || comp?.name || 'Level'}
             lookContributors={[]} // No colored outline from looks
             hasManualValue={false} // No manual value indicator on controls
             isOverridden={false} // No grey outline on controls
@@ -1736,6 +1856,7 @@ function FixtureDetail() {
             const meta = htpMetadata[comp.name] || { contributors: [], displayValue: 0, hasManualValue: false };
             return (
               <Slider
+                disabled={isViewer}
                 key={idx}
                 value={meta.displayValue}
                 onChange={(val) => {
@@ -1779,8 +1900,16 @@ function FixtureDetail() {
           <button className="back-button" onClick={() => navigate(-1)}>
             ← Back
           </button>
-          <h1>Loading...</h1>
+          <h1>{configError ? 'Could not load fixture' : 'Loading...'}</h1>
         </div>
+        {configError && (
+          <div role="alert" style={{ padding: '16px', color: '#ffbfbf' }}>
+            <p style={{ margin: '0 0 12px 0' }}>Failed to load the configuration: {configError}</p>
+            <button className="copy-button" onClick={() => { setConfigError(''); fetchConfig(); }}>
+              Retry
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -1811,6 +1940,7 @@ function FixtureDetail() {
           <button
             className={`link-toggle-button ${isProfileLinked ? 'active' : ''}`}
             onClick={toggleProfileLink}
+            disabled={isViewer}
             title={isProfileLinked
               ? `↯ Linked to ${linkedFixtureIds.length + 1} fixtures with this profile`
               : '↯ Link fixtures with this profile'}
@@ -1823,20 +1953,28 @@ function FixtureDetail() {
           <button
             className="paste-button"
             onClick={handlePasteAttributes}
-            disabled={!canPasteAttributes}
+            disabled={isViewer || !canPasteAttributes}
             title={canPasteAttributes
               ? `Paste attributes from ${attributeClipboard?.sourceFixtureName || 'clipboard'}`
               : 'No copied attributes available'}
           >
             Paste
           </button>
-          <button className="clear-button" onClick={handleClear}>
+          <button className="clear-button" onClick={handleClear} disabled={isViewer}>
             Clear
           </button>
         </div>
       </div>
       {copyPasteStatus && (
         <div className="fixture-copy-paste-status">{copyPasteStatus}</div>
+      )}
+      {isViewer && (
+        <div
+          role="status"
+          style={{ padding: '6px 16px', fontSize: '13px', color: '#9fb5cf' }}
+        >
+          View only - you do not have permission to control this fixture.
+        </div>
       )}
 
       {/* Tabs */}

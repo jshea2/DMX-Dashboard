@@ -1,37 +1,39 @@
 // Client identity management
-// Generates and stores a unique clientId for this device
+// Generates and stores a unique, secret id for this device. The server only
+// ever shares a one-way public id derived from it, so keep this value private.
 
 const CLIENT_ID_KEY = 'dmx_client_id';
 
-// Generate a UUID v4
+// Generate a random UUID v4. crypto.randomUUID is unavailable on plain-http
+// LAN pages, but crypto.getRandomValues works everywhere.
 function generateUUID() {
-  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
-    const r = Math.random() * 16 | 0;
-    const v = c === 'x' ? r : (r & 0x3 | 0x8);
-    return v.toString(16);
-  });
+  const bytes = new Uint8Array(16);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
+
+let memoryClientId = null;
 
 // Get or create clientId
 export function getClientId() {
-  let clientId = localStorage.getItem(CLIENT_ID_KEY);
-
-  if (!clientId) {
-    clientId = generateUUID();
-    localStorage.setItem(CLIENT_ID_KEY, clientId);
-    console.log('Generated new clientId:', clientId);
+  if (memoryClientId) return memoryClientId;
+  try {
+    let clientId = localStorage.getItem(CLIENT_ID_KEY);
+    if (!clientId) {
+      clientId = generateUUID();
+      localStorage.setItem(CLIENT_ID_KEY, clientId);
+    }
+    memoryClientId = clientId;
+  } catch (error) {
+    // Storage can be blocked (private browsing); fall back to an id for this page load.
+    memoryClientId = generateUUID();
   }
-
-  return clientId;
-}
-
-// Get short display ID (first 6 characters)
-export function getShortId(clientId = null) {
-  const id = clientId || getClientId();
-  return id.substring(0, 6).toUpperCase();
-}
-
-// Clear clientId (for testing/debugging)
-export function clearClientId() {
-  localStorage.removeItem(CLIENT_ID_KEY);
+  return memoryClientId;
 }

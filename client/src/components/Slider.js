@@ -1,8 +1,9 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 
 const Slider = ({
   label,
-  value,
+  ariaLabel,              // Optional accessible name (use when label is empty)
+  value: propValue,
   min = 0,
   max = 100,
   step = 1,
@@ -18,7 +19,17 @@ const Slider = ({
   customThumbColor = null, // Optional: custom RGB string for thumb color (e.g., 'rgb(255, 128, 0)')
   customTrackGradient = null // Optional: custom gradient string for track (e.g., 'linear-gradient(to right, #000, rgb(255,0,0))')
 }) => {
-  const displayValue = unit === '°' ? Math.round(value) : Math.round(value);
+  // While the user is dragging the thumb we render a local value and ignore
+  // incoming prop values (server echoes), so the thumb never rubber-bands.
+  const [dragValue, setDragValue] = useState(null);
+  const isDraggingRef = useRef(false);
+  const pendingValueRef = useRef(null);
+  const changeFrameRef = useRef(null);
+  const onChangeRef = useRef(onChange);
+  onChangeRef.current = onChange;
+
+  const value = dragValue !== null ? dragValue : propValue;
+  const displayValue = Math.round(value);
   const [isEditingValue, setIsEditingValue] = useState(false);
   const [inputValue, setInputValue] = useState(String(displayValue));
 
@@ -27,6 +38,65 @@ const Slider = ({
       setInputValue(String(displayValue));
     }
   }, [displayValue, isEditingValue]);
+
+  // Send the most recent dragged value (at most one onChange per animation frame).
+  const flushPendingChange = useCallback(() => {
+    if (changeFrameRef.current !== null) {
+      cancelAnimationFrame(changeFrameRef.current);
+      changeFrameRef.current = null;
+    }
+    if (pendingValueRef.current === null) return;
+    const next = pendingValueRef.current;
+    pendingValueRef.current = null;
+    if (typeof onChangeRef.current === 'function') {
+      onChangeRef.current(next);
+    }
+  }, []);
+
+  const endDrag = useCallback(() => {
+    if (!isDraggingRef.current) return;
+    isDraggingRef.current = false;
+    window.removeEventListener('pointerup', endDrag);
+    window.removeEventListener('pointercancel', endDrag);
+    // Always deliver the final value, then resync to props.
+    flushPendingChange();
+    setDragValue(null);
+  }, [flushPendingChange]);
+
+  const beginDrag = useCallback(() => {
+    if (disabled || isDraggingRef.current) return;
+    isDraggingRef.current = true;
+    // The pointer may be released outside the input, so listen on window.
+    window.addEventListener('pointerup', endDrag);
+    window.addEventListener('pointercancel', endDrag);
+  }, [disabled, endDrag]);
+
+  const handleRangeChange = (e) => {
+    const next = parseFloat(e.target.value);
+    if (!Number.isFinite(next)) return;
+    if (!isDraggingRef.current) {
+      // Keyboard / programmatic change: no drag in progress, send immediately.
+      onChange(next);
+      return;
+    }
+    setDragValue(next);
+    pendingValueRef.current = next;
+    if (changeFrameRef.current === null) {
+      changeFrameRef.current = requestAnimationFrame(() => {
+        changeFrameRef.current = null;
+        flushPendingChange();
+      });
+    }
+  };
+
+  useEffect(() => () => {
+    window.removeEventListener('pointerup', endDrag);
+    window.removeEventListener('pointercancel', endDrag);
+    if (changeFrameRef.current !== null) {
+      cancelAnimationFrame(changeFrameRef.current);
+      changeFrameRef.current = null;
+    }
+  }, [endDrag]);
 
   const getStepPrecision = (stepValue) => {
     if (!Number.isFinite(stepValue) || stepValue <= 0) return 0;
@@ -218,6 +288,9 @@ const Slider = ({
   const outlineOpacity = isOverridden ? 0.6 : Math.max(0.3, lookIntensity);
   const trackOutlineStyle = getTrackOutlineStyle(outlineOpacity);
 
+  const accessibleName = ariaLabel
+    || (typeof label === 'string' && label.trim() ? label : undefined);
+
   return (
     <div className="slider-group">
       <div className="slider-label">
@@ -261,8 +334,11 @@ const Slider = ({
         max={max}
         step={step}
         value={value}
-        onChange={(e) => onChange(parseFloat(e.target.value))}
+        onChange={handleRangeChange}
+        onPointerDown={beginDrag}
+        onBlur={endDrag}
         disabled={disabled}
+        aria-label={accessibleName}
         className={getThumbClass()}
         style={{
           ...getSliderStyle(),
