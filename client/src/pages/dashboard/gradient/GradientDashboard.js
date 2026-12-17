@@ -7,6 +7,7 @@ import { DIM_PALETTE, derivePalette, fixtureColor, targetsPalette, paletteStyle,
 import { useDragLevel } from './useDragLevel';
 import { useLookActions } from './useLookActions';
 import { Sheet } from './Sheet';
+import gradientLogo from '../../../assets/gradient-logo.png';
 import { selectLayoutItems } from './layout';
 import { LookSheet, NewLookSheet, LookEditor } from './LookSheets';
 import { CueDock, CueListView, GoToCueSheet, AddCueSheet, CueSheet } from './CueViews';
@@ -250,7 +251,7 @@ const GradientDashboard = ({ controller }) => {
         <Smear palette={stagePalette || DIM_PALETTE} opacity={smearOpacity} />
         <div className="g-hero-fade" />
         <div className="g-hero-bar">
-          {activeLayout.logo && <img className="g-hero-logo" src={activeLayout.logo} alt="" />}
+          <img className="g-hero-logo" src={activeLayout.logo || gradientLogo} alt="" />
           <div className="g-hero-tt">
             <h1>{activeLayout.showName === false && activeLayout.logo ? '' : (activeLayout.name || 'DMX Dashboard')}</h1>
             <p role="status">{status}</p>

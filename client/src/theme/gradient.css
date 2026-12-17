@@ -56,7 +56,7 @@
   background: linear-gradient(100deg, rgba(18,18,18,.62) 0, rgba(18,18,18,.3) 34%, rgba(18,18,18,0) 62%), linear-gradient(to bottom, transparent 45%, #121212 98%);
 }
 .ui-gradient .g-hero-bar { position: absolute; left: 18px; right: 14px; top: 0; bottom: 8px; display: flex; align-items: center; gap: 8px; z-index: 2; max-width: 1240px; margin: 0 auto; }
-.ui-gradient .g-hero-logo { height: 34px; width: auto; max-width: 84px; object-fit: contain; border-radius: 8px; flex: none; }
+.ui-gradient .g-hero-logo { height: 44px; width: auto; max-width: 84px; object-fit: contain; border-radius: 8px; flex: none; }
 .ui-gradient .g-hero-tt { flex: 1; min-width: 0; }
 .ui-gradient .g-hero h1 {
   text-shadow: 0 2px 14px rgba(0,0,0,.65); font-weight: 900; font-stretch: 125%; font-size: 24px; line-height: 1;
@@ -445,3 +445,6 @@
 .ui-gradient .settings-page.settings-modern select { background: var(--g-bg); border: 1px solid #3a3a40; border-radius: 12px; color: #fff; box-shadow: none; }
 .ui-gradient .settings-page.settings-modern .form-group input:focus,
 .ui-gradient .settings-page.settings-modern .form-group select:focus { border-color: var(--g-accent); box-shadow: none; }
+
+@media (max-width: 719px) { .ui-gradient .g-hero-logo { height: 36px; } }
+.ui-gradient .dashboard-menu .card-icon { font-size: 0; background: var(--g-accent-soft) url(../assets/gradient-logo.png) center / 70% no-repeat; }
