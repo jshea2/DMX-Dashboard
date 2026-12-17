@@ -40,7 +40,7 @@ const ConnectedUsers = ({
 
   return (
     <div
-      className={className}
+      className={`connected-users ${className}`.trim()}
       style={{
         ...containerStyle
       }}

@@ -8,7 +8,10 @@ import FixtureDetail from './pages/FixtureDetail';
 import AccessRequestNotification from './components/AccessRequestNotification';
 import { WebSocketProvider, useWebSocketContext } from './contexts/WebSocketContext';
 import { apiFetch } from './utils/api';
+import { ThemeProvider } from './theme/ThemeContext';
 import './App.css';
+import '@fontsource-variable/archivo/wdth.css';
+import './theme/gradient.css';
 
 function RootRedirect() {
   const [targetPath, setTargetPath] = useState(null);
@@ -154,6 +157,7 @@ function AppContent() {
       />
       {notice && (
         <div
+          className="app-notice"
           role="status"
           aria-live="polite"
           onClick={clearNotice}
@@ -193,7 +197,9 @@ function App() {
   return (
     <Router>
       <WebSocketProvider>
-        <AppContent />
+        <ThemeProvider>
+          <AppContent />
+        </ThemeProvider>
       </WebSocketProvider>
     </Router>
   );

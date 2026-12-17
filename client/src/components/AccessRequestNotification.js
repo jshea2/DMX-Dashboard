@@ -11,6 +11,7 @@ const AccessRequestNotification = ({ pendingRequests, onApprove, onDeny }) => {
 
   return (
     <div
+      className="access-request-notice"
       style={{
         position: 'fixed',
         top: '16px',

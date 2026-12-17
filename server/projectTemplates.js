@@ -220,7 +220,10 @@ const createBaseConfig = () => ({
     passcodeEnabled: false,
     showConnectedUsers: true,
     defaultClientRole: 'viewer',
-    autoUpdateCheck: true
+    autoUpdateCheck: true,
+    uiTheme: 'gradient',
+    uiMotion: true,
+    uiAccent: '#b3a6ff'
   },
   clients: [],
   fixtures: [],

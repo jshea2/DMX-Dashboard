@@ -2591,6 +2591,59 @@ const SettingsPage = () => {
             </div>
             <small>If there’s no internet connection, the app will skip the update check.</small>
           </div>
+
+          <div style={{ marginTop: '20px' }} className="settings-appearance">
+            <h4 style={{ marginBottom: '8px', fontSize: '15px', color: '#4a90e2' }}>Appearance</h4>
+            <div className="form-group">
+              <label htmlFor="uiTheme">Interface</label>
+              <select
+                id="uiTheme"
+                value={config.webServer?.uiTheme === 'gradient' ? 'gradient' : 'classic'}
+                onChange={(e) => updateConfig('webServer.uiTheme', e.target.value)}
+              >
+                <option value="gradient">Gradient (new)</option>
+                <option value="classic">Classic</option>
+              </select>
+              <small>
+                Applies to every device once you save. Gradient shows all looks as dimmable tiles, then all lights;
+                custom sections and toggle or radio looks are only used by Classic.
+              </small>
+            </div>
+            {config.webServer?.uiTheme === 'gradient' && (
+              <>
+                <div className="form-group checkbox-group">
+                  <input
+                    type="checkbox"
+                    id="uiMotion"
+                    checked={config.webServer?.uiMotion !== false}
+                    onChange={(e) => updateConfig('webServer.uiMotion', e.target.checked)}
+                  />
+                  <label htmlFor="uiMotion">Subtle motion</label>
+                </div>
+                <small>The slow drift in the header and look tiles. Turn it off on slow devices.</small>
+                <div className="form-group" style={{ marginTop: '12px' }}>
+                  <label htmlFor="uiAccent">Accent colour</label>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                    <input
+                      type="color"
+                      id="uiAccent"
+                      value={/^#[0-9a-f]{6}$/i.test(config.webServer?.uiAccent || '') ? config.webServer.uiAccent : '#b3a6ff'}
+                      onChange={(e) => updateConfig('webServer.uiAccent', e.target.value)}
+                      style={{ width: '56px', height: '40px', padding: '2px' }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-small"
+                      onClick={() => updateConfig('webServer.uiAccent', '#b3a6ff')}
+                    >
+                      Reset to lavender
+                    </button>
+                  </div>
+                  <small>Used for the title, the Go button and switches.</small>
+                </div>
+              </>
+            )}
+          </div>
             </>
           )}
         </div>

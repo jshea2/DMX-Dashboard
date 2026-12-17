@@ -23,11 +23,21 @@ const normalizedDefaultOr = (rawValue, fallback) => {
 const getColorEditModeStorageKey = (fixtureId, controlId) =>
   `fixture-color-edit-mode:${fixtureId}:${controlId}`;
 
-function FixtureDetail() {
-  const { fixtureId } = useParams();
-  const navigate = useNavigate();
+// Used two ways: as the /fixture/:fixtureId page (Classic), and embedded in a sheet (Gradient),
+// where the fixture and dashboard come from props and Back closes the sheet instead of navigating.
+function FixtureDetail({ fixtureId: fixtureIdProp, dashboardId: dashboardIdProp, embedded = false, onClose } = {}) {
+  const params = useParams();
+  const fixtureId = fixtureIdProp || params.fixtureId;
+  const routerNavigate = useNavigate();
+  const navigate = useCallback((...args) => {
+    if (embedded) {
+      if (typeof onClose === 'function') onClose();
+      return;
+    }
+    routerNavigate(...args);
+  }, [embedded, onClose, routerNavigate]);
   const location = useLocation();
-  const locationDashboardId = location.state?.dashboardId;
+  const locationDashboardId = dashboardIdProp || location.state?.dashboardId;
   const { state, sendUpdate, setFixtureHsv, hsvCache, configVersion, role, getDashboardRole, serverNow } = useWebSocketContext();
   const [config, setConfig] = useState(null);
   const [configError, setConfigError] = useState('');

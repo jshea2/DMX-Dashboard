@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DMX Dashboard redesign directions</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@75..125,400..800&family=Barlow:wght@400;500;600&family=Barlow+Semi+Condensed:wght@500;600;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Sans+Condensed:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#c9ccd1;color:#1a1d21;font:15px/1.45 "IBM Plex Sans",system-ui,sans-serif}
+.shell{max-width:1240px;margin:0 auto;padding:22px 18px 48px}
+.shell h1{font-size:19px;font-weight:600;margin:0 0 4px}
+.shell p.lede{margin:0 0 16px;max-width:70ch;color:#454b53}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.tabs button{font:inherit;text-align:left;padding:10px 14px;border:1px solid #9da3ab;background:#dfe1e4;border-radius:6px;cursor:pointer;flex:1 1 220px;color:inherit}
+.tabs button b{display:block;font-weight:600}
+.tabs button span{font-size:13px;color:#4c535b}
+.tabs button[aria-selected=true]{background:#1a1d21;border-color:#1a1d21;color:#fff}
+.tabs button[aria-selected=true] span{color:#c3c8ce}
+.tabs button:focus-visible,.mock button:focus-visible{outline:3px solid #2f6fed;outline-offset:2px}
+.mock{display:none;border-radius:10px;overflow:hidden;box-shadow:0 10px 30px rgba(20,24,30,.28)}
+.mock.on{display:block}
+.note{margin:14px 2px 0;max-width:78ch;color:#3a4047;font-size:14px}
+.mock button{font:inherit;cursor:pointer}
+
+/* ───────── 1. Desk ───────── */
+.d1{--bg:#1c222c;--panel:#252d3a;--well:#141920;--line:#3b4658;--text:#e9edf2;--dim:#94a1b4;--amber:#ffb000;--red:#e5484d;
+  background:var(--bg);color:var(--text);font-family:"Barlow",system-ui,sans-serif}
+.d1 .top{display:flex;align-items:center;gap:18px;padding:12px 18px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.d1 .show{font:600 20px "Barlow Semi Condensed",sans-serif;letter-spacing:.01em;margin-right:auto}
+.d1 .stat{font-size:13px;color:var(--dim)} .d1 .stat b{color:var(--text);font-weight:600;font-variant-numeric:tabular-nums}
+.d1 .lamp{display:inline-block;width:8px;height:8px;border-radius:50%;background:#42d17c;margin-right:6px;box-shadow:0 0 8px #42d17c}
+.d1 .bo{background:transparent;border:2px solid var(--red);color:#ff8f92;border-radius:4px;padding:7px 16px;font:600 15px "Barlow Semi Condensed",sans-serif}
+.d1 .body{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:1px;background:var(--line)}
+.d1 section{background:var(--bg);padding:16px 18px 18px}
+.d1 h2{font:600 14px "Barlow Semi Condensed",sans-serif;color:var(--dim);margin:0 0 14px}
+.d1 .bank{display:flex;gap:6px;justify-content:space-between}
+.d1 .strip{flex:1;display:grid;justify-items:center;gap:8px;background:var(--panel);border-radius:4px;padding:12px 4px 10px;min-width:0}
+.d1 .strip.master{background:#2f2a1c}
+.d1 .lvl{font:700 22px "Barlow Semi Condensed",sans-serif;font-variant-numeric:tabular-nums;color:var(--amber)}
+.d1 .lvl.off{color:#5c6779}
+.d1 .track{position:relative;width:44px;height:200px;touch-action:none;cursor:ns-resize;
+  background:repeating-linear-gradient(to bottom,transparent 0 19px,#48546a 19px 20px) left/8px 100% no-repeat,
+             repeating-linear-gradient(to bottom,transparent 0 19px,#48546a 19px 20px) right/8px 100% no-repeat}
+.d1 .track::before{content:"";position:absolute;left:18px;width:8px;top:0;bottom:0;background:var(--well);border-radius:4px;box-shadow:inset 0 1px 3px #000}
+.d1 .track::after{content:"";position:absolute;left:18px;width:8px;bottom:0;height:var(--v);background:var(--amber);border-radius:4px;opacity:.9}
+.d1 .cap{position:absolute;left:3px;right:3px;height:22px;bottom:calc(var(--v) - 11px);border-radius:3px;z-index:1;
+  background:linear-gradient(#69768d,#3d4759 45%,#2c3442);border-top:1px solid #9aa6ba;box-shadow:0 3px 6px rgba(0,0,0,.55)}
+.d1 .cap::after{content:"";position:absolute;left:5px;right:5px;top:9px;height:2px;background:#e9edf2}
+.d1 .nm{font:600 14px "Barlow Semi Condensed",sans-serif;text-align:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+.d1 .flash{width:44px;height:26px;border-radius:3px;border:1px solid #55617a;background:#323c4c;color:var(--dim);font-size:12px}
+.d1 .fx{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:6px}
+.d1 .ch{background:var(--panel);border-radius:4px;padding:9px 10px 10px;border-left:4px solid var(--c)}
+.d1 .ch .r{display:flex;justify-content:space-between;align-items:baseline;gap:6px}
+.d1 .ch .n{font:600 15px "Barlow Semi Condensed",sans-serif}
+.d1 .ch .a{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums}
+.d1 .ch .p{font:700 20px "Barlow Semi Condensed",sans-serif;font-variant-numeric:tabular-nums}
+.d1 .ch .bar{height:5px;background:var(--well);border-radius:3px;margin-top:6px;overflow:hidden}
+.d1 .ch .bar i{display:block;height:100%;width:var(--v);background:var(--c)}
+.d1 .play{display:flex;align-items:stretch;gap:10px;padding:14px 18px;background:#161b23;border-top:1px solid var(--line);flex-wrap:wrap}
+.d1 .cue{flex:1 1 150px;background:var(--panel);border-radius:4px;padding:9px 12px;min-width:0}
+.d1 .cue small{display:block;font-size:12px;color:var(--dim)}
+.d1 .cue b{font:600 19px "Barlow Semi Condensed",sans-serif}
+.d1 .cue.live{box-shadow:inset 0 0 0 2px var(--amber)} .d1 .cue.live b{color:var(--amber)}
+.d1 .key{border:1px solid #55617a;background:linear-gradient(#3a4557,#2b3442);color:var(--text);border-radius:4px;padding:0 18px;min-height:56px;font:600 16px "Barlow Semi Condensed",sans-serif}
+.d1 .go{background:linear-gradient(#ffc233,#f09d00);border-color:#ffd36b;color:#201600;font-size:24px;padding:0 44px}
+
+/* ───────── 2. Swatch book ───────── */
+.d2{--bg:#e6e8eb;--card:#fafbfb;--ink:#14181c;--mid:#646d76;--line:#c6ccd2;
+  background:var(--bg);color:var(--ink);font-family:"Archivo",system-ui,sans-serif;padding:22px 24px 0}
+.d2 .top{display:flex;align-items:flex-end;gap:20px;flex-wrap:wrap;margin-bottom:22px}
+.d2 .show{font-weight:800;font-stretch:125%;font-size:30px;line-height:1;letter-spacing:-.02em;margin-right:auto}
+.d2 .meta{font-size:13px;color:var(--mid)}
+.d2 .bo{border:2px solid var(--ink);background:transparent;border-radius:999px;padding:8px 18px;font-weight:600}
+.d2 h2{font-size:13px;font-weight:600;color:var(--mid);margin:0 0 10px}
+.d2 .book{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px;margin-bottom:26px}
+.d2 .sw{position:relative;height:250px;background:var(--card);border-radius:5px;overflow:hidden;cursor:ns-resize;touch-action:none;
+  box-shadow:0 1px 0 #fff inset,0 2px 5px rgba(20,24,28,.16)}
+.d2 .sw .gel{position:absolute;left:0;right:0;bottom:62px;height:calc((100% - 62px) * var(--n));background:var(--g);transition:height .08s}
+.d2 .sw::before{content:"";position:absolute;top:10px;left:50%;width:12px;height:12px;margin-left:-6px;border-radius:50%;background:var(--bg);box-shadow:inset 0 1px 2px rgba(0,0,0,.35);z-index:2}
+.d2 .sw .tag{position:absolute;left:0;right:0;bottom:0;height:62px;background:var(--card);padding:8px 10px;border-top:1px solid var(--line)}
+.d2 .sw .tag b{display:block;font-weight:700;font-stretch:112%;font-size:22px;line-height:1.05;font-variant-numeric:tabular-nums}
+.d2 .sw .tag span{font-size:13px;color:var(--mid);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.d2 .sw.live .tag{background:var(--ink)} .d2 .sw.live .tag b{color:#fff} .d2 .sw.live .tag span{color:#b7bec6}
+.d2 .cols{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);gap:26px;padding-bottom:22px}
+.d2 table{width:100%;border-collapse:collapse;font-size:14px}
+.d2 td{padding:8px 6px;border-top:1px solid var(--line);vertical-align:middle}
+.d2 td.dot i{display:block;width:18px;height:18px;border-radius:50%;background:var(--c);box-shadow:0 0 0 1px rgba(0,0,0,.15)}
+.d2 td.nm{font-weight:600} .d2 td.ad{color:var(--mid);font-variant-numeric:tabular-nums}
+.d2 td.ln{width:38%} .d2 td.ln i{display:block;height:3px;background:var(--line);position:relative}
+.d2 td.ln i::after{content:"";position:absolute;left:0;top:-2px;height:7px;width:var(--v);background:var(--ink)}
+.d2 td.pc{text-align:right;font-weight:600;font-variant-numeric:tabular-nums}
+.d2 .now{background:var(--card);border-radius:5px;padding:16px 18px;box-shadow:0 2px 5px rgba(20,24,28,.12)}
+.d2 .now .big{display:flex;align-items:baseline;gap:14px}
+.d2 .now .num{font-weight:800;font-stretch:125%;font-size:84px;line-height:.85;letter-spacing:-.04em}
+.d2 .now .ttl{font-weight:700;font-size:22px;line-height:1.1}
+.d2 .now .nx{margin:12px 0 14px;color:var(--mid);font-size:14px} .d2 .now .nx b{color:var(--ink)}
+.d2 .now .btns{display:flex;gap:8px;flex-wrap:wrap}
+.d2 .pill{border:1.5px solid var(--ink);background:transparent;border-radius:999px;padding:10px 18px;font-weight:600}
+.d2 .pill.go{background:var(--ink);color:#fff;flex:1;font-size:18px;font-stretch:112%}
+
+/* ───────── 3. Plot ───────── */
+.d3{--bg:#17324d;--deep:#10263c;--ln:#6f9fc9;--faint:#2b4d6f;--text:#eef4fa;--dim:#9fbbd4;--hot:#ffd9a0;
+  background:var(--bg);color:var(--text);font-family:"IBM Plex Sans",system-ui,sans-serif;
+  background-image:linear-gradient(var(--faint) 1px,transparent 1px),linear-gradient(90deg,var(--faint) 1px,transparent 1px);background-size:40px 40px}
+.d3 .top{display:flex;align-items:center;gap:18px;padding:12px 18px;border-bottom:1px solid var(--ln);background:var(--bg);flex-wrap:wrap}
+.d3 .show{font:600 18px "IBM Plex Sans Condensed",sans-serif;margin-right:auto}
+.d3 .meta{font-size:13px;color:var(--dim)}
+.d3 .bo{border:1px solid var(--text);background:transparent;color:var(--text);padding:7px 14px;border-radius:2px;font-weight:500}
+.d3 .body{display:grid;grid-template-columns:minmax(0,1.7fr) minmax(250px,1fr)}
+.d3 svg{display:block;width:100%;height:auto}
+.d3 svg text{font-family:"IBM Plex Sans Condensed",sans-serif;fill:var(--text)}
+.d3 .unit{cursor:pointer} .d3 .unit circle.body{fill:var(--bg);stroke:var(--text);stroke-width:1.5}
+.d3 .unit.sel circle.body{stroke:var(--hot);stroke-width:3}
+.d3 .unit:focus-visible circle.body{stroke:var(--hot);stroke-width:3}
+.d3 .rail{background:var(--deep);border-left:1px solid var(--ln);padding:16px 16px 18px}
+.d3 h2{font:500 13px "IBM Plex Sans Condensed",sans-serif;color:var(--dim);margin:0 0 10px}
+.d3 .selbox{border:1px solid var(--hot);padding:12px;margin-bottom:20px}
+.d3 .selbox .n{font:600 20px "IBM Plex Sans Condensed",sans-serif}
+.d3 .selbox .s{font-size:13px;color:var(--dim);margin-bottom:10px}
+.d3 .selbox .row{display:flex;align-items:center;gap:10px}
+.d3 .selbox .chip{width:34px;height:34px;border-radius:50%;border:2px solid var(--text)}
+.d3 .hs{flex:1;height:6px;background:var(--faint);position:relative}
+.d3 .hs i{position:absolute;left:0;top:0;bottom:0;width:var(--v);background:var(--text)}
+.d3 .hs i::after{content:"";position:absolute;right:-7px;top:-6px;width:14px;height:18px;background:var(--text)}
+.d3 .pct{font:600 18px "IBM Plex Sans Condensed",sans-serif;font-variant-numeric:tabular-nums;min-width:44px;text-align:right}
+.d3 .look{display:grid;grid-template-columns:92px 1fr 44px;align-items:center;gap:10px;padding:7px 0}
+.d3 .look .nm{font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.d3 .stack{border-top:1px solid var(--ln);background:var(--deep);padding:0 18px}
+.d3 .stack table{width:100%;border-collapse:collapse;font-size:14px}
+.d3 .stack td{padding:9px 8px;border-bottom:1px solid var(--faint);font-variant-numeric:tabular-nums}
+.d3 .stack td:first-child{width:52px;font:600 16px "IBM Plex Sans Condensed",sans-serif}
+.d3 .stack td:last-child{text-align:right;color:var(--dim)}
+.d3 .stack tr.done td{color:#6f8aa5}
+.d3 .stack tr.live td{background:var(--hot);color:#2a1c05;border-color:var(--hot)} .d3 .stack tr.live td:last-child{color:#5b4211}
+.d3 .acts{display:flex;gap:8px;padding:12px 0 16px;flex-wrap:wrap}
+.d3 .acts button{border:1px solid var(--ln);background:transparent;color:var(--text);padding:11px 18px;border-radius:2px;font-weight:500}
+.d3 .acts .go{margin-left:auto;background:var(--hot);border-color:var(--hot);color:#2a1c05;font:600 18px "IBM Plex Sans Condensed",sans-serif;padding:11px 46px}
+
+@media (max-width:760px){
+  .d1 .body,.d2 .cols,.d3 .body{grid-template-columns:1fr}
+  .d2 .book{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .d1 .track{height:150px}
+  .d3 .rail{border-left:0;border-top:1px solid var(--ln)}
+}
+</style>
+</head>
+<body>
+<div class="shell">
+  <h1>DMX Dashboard: three redesign directions</h1>
+  <p class="lede">The same show in each: your seven-fixture rig, six looks and a short cue list. Faders and swatches drag; fixtures on the plot can be selected.</p>
+
+  <div class="tabs" role="tablist">
+    <button role="tab" aria-selected="true" data-t="d1"><b>1. Desk</b><span>Borrowed from a lighting console</span></button>
+    <button role="tab" aria-selected="false" data-t="d2"><b>2. Swatch book</b><span>Looks as gel swatches, light theme</span></button>
+    <button role="tab" aria-selected="false" data-t="d3"><b>3. Plot</b><span>The rig drawn as a live light plot</span></button>
+  </div>
+
+  <!-- 1 -->
+  <div class="mock d1 on" id="d1">
+    <div class="top">
+      <div class="show">Stopgap Digital Showcase</div>
+      <div class="stat"><span class="lamp"></span>sACN universe <b>7</b></div>
+      <div class="stat"><b>3</b> people connected</div>
+      <button class="bo">Blackout</button>
+    </div>
+    <div class="body">
+      <section><h2>Looks</h2><div class="bank" id="d1bank"></div></section>
+      <section><h2>Fixtures</h2><div class="fx" id="d1fx"></div></section>
+    </div>
+    <div class="play">
+      <div class="cue"><small>Last</small><b>2 House open</b></div>
+      <div class="cue live"><small>On stage</small><b>3 Interview</b></div>
+      <div class="cue"><small>Next, 3 s fade</small><b>4 Cool wash</b></div>
+      <button class="key">Back</button>
+      <button class="key">Cue out</button>
+      <button class="key go">Go</button>
+    </div>
+  </div>
+
+  <!-- 2 -->
+  <div class="mock d2" id="d2">
+    <div class="top">
+      <div class="show">Stopgap Digital Showcase</div>
+      <div class="meta">sACN universe 7, sending<br>3 people connected</div>
+      <button class="bo">Blackout</button>
+    </div>
+    <h2>Looks</h2>
+    <div class="book" id="d2book"></div>
+    <div class="cols">
+      <div><h2>Fixtures</h2><table id="d2fx"></table></div>
+      <div><h2>Cue list</h2>
+        <div class="now">
+          <div class="big"><div class="num">3</div><div class="ttl">Interview</div></div>
+          <div class="nx">Next is <b>4 Cool wash</b>, 3 second fade</div>
+          <div class="btns"><button class="pill">Back</button><button class="pill">Cue out</button><button class="pill go">Go</button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3 -->
+  <div class="mock d3" id="d3">
+    <div class="top">
+      <div class="show">Stopgap Digital Showcase</div>
+      <div class="meta">sACN universe 7, sending</div>
+      <div class="meta">3 people connected</div>
+      <button class="bo">Blackout</button>
+    </div>
+    <div class="body">
+      <svg viewBox="0 0 640 430" id="plot" role="img" aria-label="Stage plan with seven fixtures">
+        <defs id="defs"></defs>
+        <path d="M110 60H530V290Q320 330 110 290Z" fill="#10263c" stroke="#6f9fc9" stroke-width="1.5"/>
+        <g id="beams" style="mix-blend-mode:screen"></g>
+        <path d="M110 60H530" stroke="#eef4fa" stroke-width="3"/>
+        <text x="320" y="80" text-anchor="middle" font-size="12" opacity=".7">Upstage wall</text>
+        <text x="320" y="424" text-anchor="middle" font-size="12" opacity=".7">Audience</text>
+        <g id="units"></g>
+      </svg>
+      <div class="rail">
+        <h2>Selected fixture</h2>
+        <div class="selbox">
+          <div class="n" id="sn"></div><div class="s" id="ss"></div>
+          <div class="row"><div class="chip" id="sc"></div><div class="hs" id="sh"><i></i></div><div class="pct" id="sp"></div></div>
+        </div>
+        <h2>Looks</h2>
+        <div id="d3looks"></div>
+      </div>
+    </div>
+    <div class="stack">
+      <table>
+        <tr class="done"><td>1</td><td>Preshow</td><td>5 s</td></tr>
+        <tr class="done"><td>2</td><td>House open</td><td>3 s</td></tr>
+        <tr class="live"><td>3</td><td>Interview</td><td>On stage</td></tr>
+        <tr><td>4</td><td>Cool wash</td><td>3 s</td></tr>
+        <tr><td>5</td><td>Scene shift</td><td>1.5 s</td></tr>
+      </table>
+      <div class="acts"><button>Back</button><button>Cue out</button><button>Add cue</button><button class="go">Go</button></div>
+    </div>
+  </div>
+
+  <p class="note" id="note"></p>
+</div>
+
+<script>
+const looks=[
+ {n:'Warm',v:80,g:'linear-gradient(160deg,#ffb347,#ff7a3d)'},
+ {n:'Cool wash',v:35,g:'linear-gradient(160deg,#5aa9ff,#2f5bd6)'},
+ {n:'Interview',v:100,g:'linear-gradient(160deg,#ffe6bd,#f3b56b)',live:1},
+ {n:'House open',v:0,g:'linear-gradient(160deg,#c77dff,#7b3fd1)'},
+ {n:'Scene shift',v:0,g:'linear-gradient(160deg,#2ad1b8,#168a9c)'},
+ {n:'Preshow',v:15,g:'linear-gradient(160deg,#ff5d8f,#c2185b)'}];
+const fx=[
+ {n:'Front L',a:'7 / 1',v:75,c:'#ffcf8a',x:120,y:372,tx:230,ty:230},
+ {n:'Front R',a:'7 / 4',v:75,c:'#ffcf8a',x:520,y:372,tx:410,ty:230},
+ {n:'Back Light',a:'7 / 7',v:70,c:'#7aa8ff',x:300,y:34,tx:300,ty:140},
+ {n:'Rim Light',a:'7 / 9',v:45,c:'#ff9a3c',x:578,y:110,tx:460,ty:230},
+ {n:'Key Light',a:'7 / 11',v:90,c:'#ffe9c4',x:250,y:364,tx:290,ty:225},
+ {n:'mc pro',a:'7 / 17',v:60,c:'#ff4fa3',x:62,y:150,tx:190,ty:190},
+ {n:'Mover',a:'7 / 21',v:80,c:'#5fe0c8',x:470,y:34,tx:400,ty:150}];
+const $=id=>document.getElementById(id);
+
+// 1. Desk
+$('d1bank').innerHTML=looks.map(l=>`<div class="strip"><div class="lvl ${l.v?'':'off'}">${l.v}</div>
+ <div class="track" style="--v:${l.v}%" data-drag="d1"><div class="cap"></div></div>
+ <div class="nm">${l.n}</div><button class="flash" aria-label="Flash ${l.n}">Flash</button></div>`).join('')+
+ `<div class="strip master"><div class="lvl">100</div><div class="track" style="--v:100%" data-drag="d1"><div class="cap"></div></div><div class="nm">Master</div><button class="flash">Full</button></div>`;
+$('d1fx').innerHTML=fx.map(f=>`<div class="ch" style="--c:${f.c};--v:${f.v}%"><div class="r"><span class="n">${f.n}</span><span class="p">${f.v}</span></div>
+ <div class="r"><span class="a">Address ${f.a}</span></div><div class="bar"><i></i></div></div>`).join('');
+
+// 2. Swatch book
+$('d2book').innerHTML=looks.map(l=>`<div class="sw ${l.live?'live':''}" style="--n:${l.v/100};--g:${l.g}" data-drag="d2">
+ <div class="gel"></div><div class="tag"><b>${l.v}</b><span>${l.n}</span></div></div>`).join('');
+$('d2fx').innerHTML=fx.map(f=>`<tr style="--c:${f.c};--v:${f.v}%"><td class="dot"><i></i></td><td class="nm">${f.n}</td><td class="ad">${f.a}</td><td class="ln"><i></i></td><td class="pc">${f.v}</td></tr>`).join('');
+
+// 3. Plot
+$('defs').innerHTML=fx.map((f,i)=>`<radialGradient id="b${i}"><stop offset="0" stop-color="${f.c}" stop-opacity="${f.v/125}"/><stop offset="1" stop-color="${f.c}" stop-opacity="0"/></radialGradient>`).join('');
+$('beams').innerHTML=fx.map((f,i)=>`<ellipse cx="${f.tx}" cy="${f.ty}" rx="78" ry="50" fill="url(#b${i})"/>`).join('');
+$('units').innerHTML=fx.map((f,i)=>{const dx=f.tx-f.x,dy=f.ty-f.y,d=Math.hypot(dx,dy),ux=dx/d,uy=dy/d,right=f.x>320;
+ const ly=f.y<60?f.y-4:f.y+4, lx=right?f.x-20:f.x+20, anc=right?'end':'start';
+ return `<g class="unit" tabindex="0" data-i="${i}" role="button" aria-label="${f.n}">
+ <line x1="${f.x}" y1="${f.y}" x2="${f.x+ux*46}" y2="${f.y+uy*46}" stroke="${f.c}" stroke-width="2" stroke-dasharray="3 4"/>
+ <circle class="body" cx="${f.x}" cy="${f.y}" r="12"/><circle cx="${f.x}" cy="${f.y}" r="5" fill="${f.c}"/>
+ <text x="${lx}" y="${ly}" text-anchor="${anc}" font-size="13" font-weight="600">${f.n}</text>
+ <text x="${lx}" y="${ly+15}" text-anchor="${anc}" font-size="12" opacity=".75">${f.v}%</text></g>`}).join('');
+function sel(i){const f=fx[i];document.querySelectorAll('.unit').forEach((u,k)=>u.classList.toggle('sel',k==i));
+ $('sn').textContent=f.n;$('ss').textContent='Address '+f.a;$('sc').style.background=f.c;$('sh').style.setProperty('--v',f.v+'%');$('sp').textContent=f.v+'%';}
+document.querySelectorAll('.unit').forEach(u=>{u.onclick=()=>sel(u.dataset.i);u.onkeydown=e=>{if(e.key=='Enter'||e.key==' '){e.preventDefault();sel(u.dataset.i)}}});
+sel(4);
+$('d3looks').innerHTML=looks.map(l=>`<div class="look"><div class="nm">${l.n}</div><div class="hs" style="--v:${l.v}%"><i></i></div><div class="pct" style="font-size:15px">${l.v}</div></div>`).join('');
+
+// drag
+document.addEventListener('pointerdown',e=>{const t=e.target.closest('[data-drag]');if(!t)return;t.setPointerCapture(e.pointerId);
+ const set=ev=>{const r=t.getBoundingClientRect(),pad=t.dataset.drag=='d2'?62:0;
+  const v=Math.round(Math.max(0,Math.min(1,(r.bottom-pad-ev.clientY)/(r.height-pad)))*100);
+  if(t.dataset.drag=='d1'){t.style.setProperty('--v',v+'%');const l=t.parentNode.querySelector('.lvl');l.textContent=v;l.classList.toggle('off',!v)}
+  else{t.style.setProperty('--n',v/100);t.querySelector('b').textContent=v}};
+ set(e);t.onpointermove=set;t.onpointerup=()=>{t.onpointermove=null}});
+
+// tabs
+const notes={
+ d1:'Desk: slate blue instead of flat grey, amber reserved for anything live, real fader strips with level numbers on top, and one oversized Go key. Feels like hardware an operator already knows.',
+ d2:'Swatch book: each look is a gel swatch that fills with its colour as it comes up, so the colour is the interface. Light theme for rehearsal rooms and daylight; the cue on stage is shown as one large number.',
+ d3:'Plot: the dashboard is the stage. Fixtures sit where they hang and throw their live colour on the floor; select one to adjust it. Cue stack reads like a stage manager\'s list. This one needs fixture positions, so it is the most work.'};
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x==b));
+ document.querySelectorAll('.mock').forEach(m=>m.classList.toggle('on',m.id==b.dataset.t));$('note').textContent=notes[b.dataset.t]});
+$('note').textContent=notes.d1;
+</script>
+</body>
+</html>

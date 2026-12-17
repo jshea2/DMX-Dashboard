@@ -8,6 +8,15 @@
 
 - [Download DMX Dashboard (latest release)](https://github.com/jshea2/DMX-Dashboard/releases/latest)
 
+## What’s New (v1.2.0)
+
+- New **Gradient** interface: a dark dashboard where every look is a tile you drag to dim and mix, and every light is a bar that fills with its live colour.
+- A look’s colours are taken from the lights it holds. Add a look from what is on stage, rename, duplicate, edit its lights or delete it from the look’s own menu.
+- Floating cue bar (**Add cue**, **Out**, **Back**, **Go to**, **Go**) and a cue list view.
+- Tap a light for its full controls (colour wheel, pan/tilt and the rest) in a side sheet.
+- **Classic** is still included. Choose the interface in **Settings → Networking / IO → Appearance**. Existing shows stay on Classic until you switch; add `?ui=classic` or `?ui=gradient` to any address to try one in a single browser tab.
+- Gradient shows all of a dashboard’s looks and lights in one fixed layout; custom sections and Toggle / Radio look types apply to Classic only.
+
 ## What’s New (v1.1.x)
 
 - Modern dashboard and settings visual redesign.

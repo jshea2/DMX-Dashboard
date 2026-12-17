@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DMX Dashboard simple directions</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;background:#d5d7db;color:#1b1d21;font:15px/1.4 -apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif}
+button{font:inherit;color:inherit;cursor:pointer;border:0;background:none;padding:0}
+button:focus-visible,[tabindex]:focus-visible{outline:3px solid #2f7bf6;outline-offset:2px}
+.shell{max-width:1280px;margin:0 auto;padding:20px 18px 40px}
+.shell h1{font-size:19px;font-weight:600;margin:0 0 4px}
+.lede{margin:0 0 14px;max-width:72ch;color:#474c54}
+.tabs{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:14px}
+.tabs button{text-align:left;padding:10px 14px;border:1px solid #a3a8b0;background:#e6e7ea;border-radius:10px;flex:1 1 220px}
+.tabs b{display:block;font-weight:600}.tabs span{font-size:13px;color:#555b63}
+.tabs button[aria-selected=true]{background:#1b1d21;border-color:#1b1d21;color:#fff}
+.tabs button[aria-selected=true] span{color:#c5c9cf}
+.stage{display:none;gap:18px;align-items:flex-start}
+.stage.on{display:flex}
+.frame{container-type:inline-size;border-radius:28px;overflow:hidden;box-shadow:0 12px 34px rgba(20,22,28,.3);position:relative}
+.frame.phone{flex:0 0 372px;height:760px;overflow-y:auto}
+.frame.wide{flex:1;min-width:0;height:760px;overflow-y:auto;border-radius:18px}
+.note{margin:14px 2px 0;max-width:80ch;color:#3c4148;font-size:14px}
+@media (max-width:900px){.stage.on{flex-direction:column}.frame.phone{flex-basis:auto;width:100%;max-width:372px}.frame.wide{width:100%;flex:none}}
+.t1,.t2,.t3{display:flex;flex-direction:column}
+.pad{flex:1;padding:22px 18px 110px}
+@container (min-width:600px){.pad{padding:28px 30px 110px}}
+.hd{display:flex;align-items:flex-start;gap:12px;margin-bottom:20px}
+.hd h2{font-size:28px;line-height:1.1;font-weight:700;letter-spacing:-.02em;margin:0 0 4px}
+.hd p{margin:0;font-size:14px}
+.hd .sp{margin-left:auto}
+.sec{font-size:17px;font-weight:600;margin:22px 0 10px}
+.cuebar{position:sticky;bottom:14px;margin:-88px 14px 14px;display:flex;align-items:center;gap:10px;padding:10px 10px 10px 16px;border-radius:22px;z-index:3}
+.cuebar .t{min-width:0;flex:1}.cuebar .t b{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cuebar .t span{font-size:13px;display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cuebar button{height:46px;border-radius:23px;padding:0 16px;font-weight:600}
+.cuebar .go{padding:0 28px;font-size:17px}
+
+/* ── 1 Tiles ── */
+.t1{background:linear-gradient(165deg,#4a3a5c 0%,#243352 42%,#1c2233 70%,#3d2c33 100%);color:#fff;min-height:100%}
+.t1 .hd p{color:rgba(255,255,255,.72)}
+.t1 .bo{background:rgba(255,255,255,.16);border-radius:20px;padding:9px 14px;font-weight:600;font-size:14px;backdrop-filter:blur(20px)}
+.t1 .bo.on{background:#ff453a}
+.t1 .looks{display:flex;gap:8px;overflow-x:auto;margin:0 -18px;padding:2px 18px;scrollbar-width:none}
+.t1 .lk{flex:none;display:flex;align-items:center;gap:8px;padding:11px 16px 11px 12px;border-radius:16px;background:rgba(255,255,255,.14);font-weight:600;font-size:15px;backdrop-filter:blur(20px)}
+.t1 .lk i{width:18px;height:18px;border-radius:50%;background:var(--g)}
+.t1 .lk.on{background:rgba(255,255,255,.94);color:#16181d}
+.t1 .grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px}
+@container (min-width:600px){.t1 .grid{grid-template-columns:repeat(auto-fill,minmax(170px,1fr))}}
+.t1 .tile{position:relative;height:104px;border-radius:20px;background:rgba(18,20,28,.5);overflow:hidden;padding:12px 14px;display:flex;flex-direction:column;justify-content:space-between;touch-action:pan-y;user-select:none;cursor:pointer;backdrop-filter:blur(20px);color:rgba(255,255,255,.62)}
+.t1 .tile .fill{position:absolute;inset:0 auto 0 0;width:var(--v);background:var(--c);opacity:0}
+.t1 .tile .ic{position:relative;width:34px;height:34px;border-radius:50%;background:rgba(255,255,255,.16)}
+.t1 .tile .tx{position:relative}.t1 .tile b{display:block;font-size:15px;font-weight:600}.t1 .tile span{font-size:13px}
+.t1 .tile.on{background:rgba(255,255,255,.93);color:#16181d}
+.t1 .tile.on .fill{opacity:.32}
+.t1 .tile.on .ic{background:var(--c);box-shadow:0 0 14px var(--c)}
+.t1 .tile.on span{color:#5b6068}
+.t1 .cuebar{background:rgba(30,33,44,.72);backdrop-filter:blur(24px);box-shadow:0 6px 20px rgba(0,0,0,.35)}
+.t1 .cuebar .t span{color:rgba(255,255,255,.65)}
+.t1 .cuebar button{background:rgba(255,255,255,.16)}
+.t1 .cuebar .go{background:#fff;color:#16181d}
+
+/* ── 2 Glow ── */
+.t2{background:#17191f;color:#fff;min-height:100%}
+.t2 .hd p{color:#9aa0ab}
+.t2 .bo{background:#2a2d36;border-radius:20px;padding:9px 14px;font-weight:600;font-size:14px}
+.t2 .bo.on{background:#ff453a}
+.t2 .looks{display:flex;gap:14px;overflow-x:auto;margin:0 -18px;padding:4px 18px;scrollbar-width:none}
+.t2 .lk{flex:none;width:68px;text-align:center;font-size:13px;color:#b9bec8}
+.t2 .lk i{display:block;width:60px;height:60px;margin:0 auto 6px;border-radius:50%;background:var(--g);box-shadow:0 0 0 3px #17191f,0 0 0 0 #fff}
+.t2 .lk.on{color:#fff;font-weight:600}.t2 .lk.on i{box-shadow:0 0 0 3px #17191f,0 0 0 5.5px #fff}
+.t2 .rows{display:grid;gap:10px}
+@container (min-width:600px){.t2 .rows{grid-template-columns:1fr 1fr}}
+.t2 .row{position:relative;height:66px;border-radius:18px;background:#262932;overflow:hidden;display:flex;align-items:center;padding:0 14px 0 18px;touch-action:pan-y;user-select:none;cursor:ew-resize}
+.t2 .row .fill{position:absolute;inset:0 auto 0 0;width:var(--v);background:linear-gradient(90deg,color-mix(in srgb,var(--c) 70%,#000),var(--c));border-radius:0 18px 18px 0;opacity:0}
+.t2 .row.on .fill{opacity:1}
+.t2 .row .tx{position:relative;flex:1;min-width:0}
+.t2 .row b{display:block;font-size:16px;font-weight:600}.t2 .row span{font-size:13px;color:#9aa0ab}
+.t2 .row.on b,.t2 .row.on span{color:#14161a}
+.t2 .row.on.low b{color:#fff}.t2 .row.on.low span{color:#c9ced6}
+.sw{position:relative;flex:none;width:50px;height:30px;border-radius:15px;background:#4a4e59}
+.sw::after{content:"";position:absolute;top:3px;left:3px;width:24px;height:24px;border-radius:50%;background:#fff;transition:transform .15s;box-shadow:0 1px 3px rgba(0,0,0,.3)}
+.sw.on{background:#34c759}.sw.on::after{transform:translateX(20px)}
+.t2 .cuebar{background:#2a2d36;box-shadow:0 6px 20px rgba(0,0,0,.45)}
+.t2 .cuebar .t span{color:#9aa0ab}
+.t2 .cuebar button{background:#3a3e49}
+.t2 .cuebar .go{background:#fff;color:#14161a}
+
+/* ── 3 Light list ── */
+.t3{background:#f1f2f5;color:#1b1d21;min-height:100%}
+.t3 .hd p{color:#6a7079}
+.t3 .bo{background:#fff;border-radius:20px;padding:9px 14px;font-weight:600;font-size:14px;box-shadow:0 1px 2px rgba(0,0,0,.08)}
+.t3 .bo.on{background:#d93025;color:#fff}
+.t3 .cols{display:grid;gap:14px}
+@container (min-width:700px){.t3 .cols{grid-template-columns:1.4fr 1fr;align-items:start}}
+.t3 .card{background:#fff;border-radius:16px;padding:6px 16px;box-shadow:0 1px 2px rgba(0,0,0,.06)}
+.t3 .card h3{font-size:14px;font-weight:600;color:#6a7079;margin:12px 0 6px}
+.t3 .ent{display:grid;grid-template-columns:40px minmax(0,1fr) 50px;gap:4px 12px;align-items:center;padding:11px 0;border-top:1px solid #ecedf0}
+.t3 .ent:first-of-type{border-top:0}
+.t3 .ent .ic{width:40px;height:40px;border-radius:50%;background:#e9eaee;grid-row:span 2}
+.t3 .ent.on .ic{background:color-mix(in srgb,var(--c) 55%,#fff);box-shadow:inset 0 0 0 2px var(--c)}
+.t3 .ent b{font-weight:600;font-size:15px}.t3 .ent b small{font-weight:400;font-size:13px;color:#6a7079;margin-left:6px}
+.t3 .ent .sw{grid-row:span 2;background:#cfd2d8}.t3 .ent .sw.on{background:#f5a400}
+.t3 .sl{position:relative;height:22px;touch-action:none;cursor:ew-resize}
+.t3 .sl::before{content:"";position:absolute;left:0;right:0;top:9px;height:4px;border-radius:2px;background:#e3e5e9}
+.t3 .sl i{position:absolute;left:0;top:9px;height:4px;border-radius:2px;width:var(--v);background:#c5c8ce}
+.t3 .sl i::after{content:"";position:absolute;right:-9px;top:-7px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 4px rgba(0,0,0,.3)}
+.t3 .ent.on .sl i{background:#f5a400}
+.t3 .lkgrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;padding:4px 0 12px}
+.t3 .lk{display:flex;align-items:center;gap:9px;padding:12px;border-radius:12px;background:#f1f2f5;font-weight:600;font-size:14px;text-align:left}
+.t3 .lk i{flex:none;width:16px;height:16px;border-radius:50%;background:var(--g)}
+.t3 .lk.on{background:#1b1d21;color:#fff}
+.t3 .cuebar{background:#fff;box-shadow:0 4px 18px rgba(0,0,0,.16)}
+.t3 .cuebar .t span{color:#6a7079}
+.t3 .cuebar button{background:#eceef1}
+.t3 .cuebar .go{background:#1b1d21;color:#fff}
+</style>
+</head>
+<body>
+<div class="shell">
+  <h1>DMX Dashboard: simple, smart-home style</h1>
+  <p class="lede">Each direction is shown as a phone and as a tablet or desktop window. Everything works: tap a light to switch it, drag across it to dim, tap a look, press Go.</p>
+  <div class="tabs" role="tablist">
+    <button role="tab" data-t="1" aria-selected="true"><b>1. Tiles</b><span>Apple Home feel</span></button>
+    <button role="tab" data-t="2" aria-selected="false"><b>2. Glow</b><span>Hue and LIFX feel</span></button>
+    <button role="tab" data-t="3" aria-selected="false"><b>3. Light list</b><span>Home Assistant feel</span></button>
+  </div>
+  <div class="stage on" id="s1"><div class="frame phone"></div><div class="frame wide"></div></div>
+  <div class="stage" id="s2"><div class="frame phone"></div><div class="frame wide"></div></div>
+  <div class="stage" id="s3"><div class="frame phone"></div><div class="frame wide"></div></div>
+  <p class="note" id="note"></p>
+</div>
+<script>
+const looks=[
+ {n:'Warm',g:'linear-gradient(140deg,#ffc56b,#ff7a3d)',lv:[80,80,30,40,70,0,0]},
+ {n:'Cool wash',g:'linear-gradient(140deg,#7cc0ff,#2f5bd6)',lv:[40,40,90,20,30,0,60]},
+ {n:'Interview',g:'linear-gradient(140deg,#fff0d6,#f3b56b)',lv:[75,75,70,45,90,0,0]},
+ {n:'House open',g:'linear-gradient(140deg,#d7a1ff,#7b3fd1)',lv:[30,30,50,0,0,60,40]},
+ {n:'Scene shift',g:'linear-gradient(140deg,#5fe0c8,#168a9c)',lv:[0,0,25,0,0,0,35]},
+ {n:'Preshow',g:'linear-gradient(140deg,#ff8fb0,#c2185b)',lv:[20,20,40,60,0,80,50]}];
+const fx=[['Front L','#ffcf8a'],['Front R','#ffcf8a'],['Back Light','#7aa8ff'],['Rim Light','#ff9a3c'],['Key Light','#ffe9c4'],['mc pro','#ff5fae'],['Mover','#5fe0c8']]
+ .map(([n,c])=>({n,c,v:0,on:false}));
+const cues=['Preshow','House open','Interview','Cool wash','Scene shift'];
+let look=2,cue=2,bo=false;
+const applyLook=i=>{look=i;looks[i].lv.forEach((v,k)=>{fx[k].v=v||fx[k].v||50;fx[k].on=v>0})};
+applyLook(2);
+
+const st=f=>f.on?f.v+'%':'Off';
+const status=()=>{const n=bo?0:fx.filter(f=>f.on).length;return (bo?'Blackout. ':'')+(n?n+(n==1?' light on':' lights on'):'All lights off')};
+const head=()=>`<div class="hd"><div><h2>Stopgap Showcase</h2><p>${status()}</p></div><button class="bo sp ${bo?'on':''}" data-bo>${bo?'Restore':'Blackout'}</button></div>`;
+const cuebar=()=>`<div class="cuebar"><div class="t"><b>Cue ${cue+1}, ${cues[cue]}</b><span>Next: ${cues[(cue+1)%cues.length]}</span></div><button data-back>Back</button><button class="go" data-go>Go</button></div>`;
+const V={
+ 1:()=>`<div class="t1"><div class="pad">${head()}
+  <div class="looks">${looks.map((l,i)=>`<button class="lk ${i==look?'on':''}" data-look="${i}" style="--g:${l.g}"><i></i>${l.n}</button>`).join('')}</div>
+  <div class="sec">Lights</div>
+  <div class="grid">${fx.map((f,i)=>`<div class="tile ${f.on?'on':''}" tabindex="0" role="button" data-f="${i}" style="--c:${f.c};--v:${f.v}%"><div class="fill"></div><div class="ic"></div><div class="tx"><b>${f.n}</b><span>${st(f)}</span></div></div>`).join('')}</div>
+  </div>${cuebar()}</div>`,
+ 2:()=>`<div class="t2"><div class="pad">${head()}
+  <div class="looks">${looks.map((l,i)=>`<button class="lk ${i==look?'on':''}" data-look="${i}" style="--g:${l.g}"><i></i>${l.n}</button>`).join('')}</div>
+  <div class="sec">Lights</div>
+  <div class="rows">${fx.map((f,i)=>`<div class="row ${f.on?'on':''} ${f.v<38?'low':''}" data-f="${i}" style="--c:${f.c};--v:${f.v}%"><div class="fill"></div><div class="tx"><b>${f.n}</b><span>${st(f)}</span></div><button class="sw ${f.on?'on':''}" data-tg="${i}" aria-label="Switch ${f.n}"></button></div>`).join('')}</div>
+  </div>${cuebar()}</div>`,
+ 3:()=>`<div class="t3"><div class="pad">${head()}<div class="cols">
+  <div class="card"><h3>Lights</h3>${fx.map((f,i)=>`<div class="ent ${f.on?'on':''}" style="--c:${f.c};--v:${f.v}%"><div class="ic"></div><b>${f.n}<small>${st(f)}</small></b><button class="sw ${f.on?'on':''}" data-tg="${i}" aria-label="Switch ${f.n}"></button><div class="sl" data-s="${i}"><i></i></div></div>`).join('')}</div>
+  <div class="card"><h3>Looks</h3><div class="lkgrid">${looks.map((l,i)=>`<button class="lk ${i==look?'on':''}" data-look="${i}" style="--g:${l.g}"><i></i>${l.n}</button>`).join('')}</div></div>
+  </div></div>${cuebar()}</div>`};
+let tab=1;
+function draw(){document.querySelectorAll('#s'+tab+' .frame').forEach(fr=>{const y=fr.scrollTop;fr.innerHTML=V[tab]();fr.scrollTop=y})}
+draw();
+
+let drag=null;
+document.addEventListener('pointerdown',e=>{
+ const s=e.target.closest('[data-s]'),f=e.target.closest('[data-f]');
+ if(e.target.closest('[data-tg]'))return;
+ if(s){drag={i:+s.dataset.s,r:s.getBoundingClientRect(),x:e.clientX,live:true};move(e)}
+ else if(f){drag={i:+f.dataset.f,r:f.getBoundingClientRect(),x:e.clientX,live:false}}});
+function move(e){if(!drag)return;if(!drag.live&&Math.abs(e.clientX-drag.x)<6)return;drag.live=true;
+ const v=Math.round(Math.max(0,Math.min(1,(e.clientX-drag.r.left)/drag.r.width))*100),f=fx[drag.i];f.v=Math.max(v,1);f.on=v>0;look=-1;draw()}
+document.addEventListener('pointermove',move);
+document.addEventListener('pointerup',()=>{if(drag&&!drag.live&&drag.tap!==false){const f=fx[drag.i];f.on=!f.on;look=-1;draw()}drag=null});
+document.addEventListener('click',e=>{const t=e.target.closest('[data-tg],[data-look],[data-go],[data-back],[data-bo]');if(!t)return;
+ if(t.dataset.tg!=null){const f=fx[+t.dataset.tg];f.on=!f.on;look=-1}
+ else if(t.dataset.look!=null){applyLook(+t.dataset.look);bo=false}
+ else if('go' in t.dataset){cue=(cue+1)%cues.length;const i=looks.findIndex(l=>l.n==cues[cue]);if(i>=0)applyLook(i);bo=false}
+ else if('back' in t.dataset){cue=(cue+cues.length-1)%cues.length;const i=looks.findIndex(l=>l.n==cues[cue]);if(i>=0)applyLook(i)}
+ else{bo=!bo;if(bo)fx.forEach(f=>f.on=false);else if(look>=0)applyLook(look)}
+ draw()});
+document.addEventListener('keydown',e=>{const f=e.target.closest?.('[data-f]');if(f&&(e.key=='Enter'||e.key==' ')){e.preventDefault();fx[+f.dataset.f].on=!fx[+f.dataset.f].on;draw()}});
+
+const notes={
+ 1:'Tiles: one tile per light. A lit tile turns white and tints with its colour up to its level; tap to switch, drag across to dim. Looks are a row of chips, and the cue list shrinks to one floating bar with Go.',
+ 2:'Glow: every light is a wide bar that fills with its own colour, so the screen looks like the stage. Looks are round swatches along the top. The most colourful of the three and the easiest to hit on a phone in the dark.',
+ 3:'Light list: a calm light theme with plain rows, a slider and a switch for each light. The least flashy, the clearest in daylight, and closest to how the settings pages could look too.'};
+document.querySelectorAll('.tabs button').forEach(b=>b.onclick=()=>{tab=+b.dataset.t;
+ document.querySelectorAll('.tabs button').forEach(x=>x.setAttribute('aria-selected',x==b));
+ document.querySelectorAll('.stage').forEach(s=>s.classList.toggle('on',s.id=='s'+tab));document.getElementById('note').textContent=notes[tab];draw()});
+document.getElementById('note').textContent=notes[1];
+</script>
+</body>
+</html>

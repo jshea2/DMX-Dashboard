@@ -9,6 +9,8 @@ const {
 
 const { publicClientId, shortIdFromSecret } = require('./clientIds');
 
+// Interfaces the client can draw: the original one and the dark gradient one added in 1.2.0.
+const UI_THEMES = ['classic', 'gradient'];
 const CONFIG_FILE = process.env.DMX_CONFIG_PATH || path.join(__dirname, 'config.json');
 const CONFIG_BACKUP_FILE = `${CONFIG_FILE}.bak`;
 const CLIENT_ID_SCHEME = 2;
@@ -124,9 +126,17 @@ class Config {
     ['fixtureProfiles', 'fixtures', 'looks', 'clients'].forEach((key) => {
       if (config[key] === undefined || config[key] === null) config[key] = blank[key] || [];
     });
+    // Shows saved before 1.2.0 never chose an interface. Keep those on Classic until
+    // someone switches in Settings; only brand-new shows start on the new one.
+    const hadUiTheme = isPlainObject(config.webServer) && UI_THEMES.includes(config.webServer.uiTheme);
     ['server', 'webServer'].forEach((key) => {
       config[key] = { ...blank[key], ...(isPlainObject(config[key]) ? config[key] : {}) };
     });
+    if (!hadUiTheme) config.webServer.uiTheme = 'classic';
+    if (typeof config.webServer.uiMotion !== 'boolean') config.webServer.uiMotion = true;
+    if (!/^#[0-9a-f]{6}$/i.test(String(config.webServer.uiAccent || ''))) {
+      config.webServer.uiAccent = blank.webServer.uiAccent;
+    }
     if (config.network === undefined || config.network === null) {
       config.network = blank.network;
     } else if (isPlainObject(config.network)) {
@@ -787,6 +797,12 @@ class Config {
     const blank = createBlankConfig();
     blank.clients = this.config.clients || [];
     blank.clientIdScheme = this.config.clientIdScheme;
+    // So is the interface choice: starting a new show should not change how the app looks.
+    ['uiTheme', 'uiMotion', 'uiAccent'].forEach((key) => {
+      if (this.config.webServer && this.config.webServer[key] !== undefined) {
+        blank.webServer[key] = this.config.webServer[key];
+      }
+    });
     this.config = this.normalizeConfig(blank);
     return this.save();
   }

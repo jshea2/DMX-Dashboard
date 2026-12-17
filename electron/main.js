@@ -706,13 +706,23 @@ const createWindow = async () => {
     console.warn('[Electron] Server wait timeout:', err.message);
   }
 
+  // Match the window's first paint to the chosen interface so it does not flash the other colour.
+  const windowBackground = () => {
+    try {
+      const saved = JSON.parse(fs.readFileSync(getConfigPath(), 'utf8'));
+      return saved?.webServer?.uiTheme === 'classic' ? '#1a1a2e' : '#121212';
+    } catch (err) {
+      return '#121212';
+    }
+  };
+
   const win = new BrowserWindow({
     width: 850,
     height: 950,
     minWidth: 400,
     minHeight: 400,
     title: 'DMX Dashboard',
-    backgroundColor: '#1a1a2e',
+    backgroundColor: windowBackground(),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
